@@ -1,0 +1,10 @@
+# scan output created by the web UI / scans
+runs/
+.recon_state/
+
+# python
+__pycache__/
+*.pyc
+
+# os
+.DS_Store

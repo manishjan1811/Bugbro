@@ -1,0 +1,2109 @@
+#!/usr/bin/env python3
+"""bugscan.py - WebRecon orchestrator (Python rewrite of bug.sh).
+
+bug.sh is left completely untouched; this is a from-scratch, parallel
+implementation that fixes the issues found during its code review:
+
+  CRITICAL - every active/fuzzing step (CORS, SSRF, NoSQLi/traversal,
+             cache-poisoning, open-redirect, dalfox, sqlmap, corsy,
+             secrets-fetch, graphql) is gated by a real scope check.
+             URLs/hosts that are not the target domain or a subdomain
+             of it are never requested; they are logged to
+             out_of_scope_skipped.txt instead.
+  HIGH     - a tool's exit code / stderr is actually inspected, not just
+             "did a file get written". One tool failing or crashing never
+             kills the whole run (no set -e / pipefail footguns).
+  HIGH     - tool banner / progress noise is stripped before it can be
+             counted as real data (the findomain "subdomain count" bug).
+  HIGH     - binary names match what tools_fixed.py actually installs
+             (paramspider, corsy, linkfinder, jwt_tool, secretfinder -
+             not paramspider.py / ./Corsy / ./linkfinder.py / jwt_tool.py).
+  MEDIUM   - no silent head -n 200/300 truncation; the full in-scope
+             corpus is processed by default and any cap is explicit and
+             reported (processed X/Y, truncated: yes/no).
+  MEDIUM   - independent per-host/per-url checks run concurrently.
+  MEDIUM   - resuming into an existing folder no longer cd's into it
+             twice (no more <domain>/<domain> nesting).
+
+Usage:
+    python3 bugscan.py example.com
+    python3 bugscan.py --mode quick --workdir ./out example.com
+    python3 bugscan.py --resume --json targets.txt
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import ssl
+import string
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+# ============================================================================
+# UI / colors
+# ============================================================================
+
+# Without this, stdout is fully block-buffered (not line-buffered) whenever
+# it isn't a TTY - e.g. piped through `tee`/`tail`, redirected to a file, or
+# run under `timeout`. Progress prints then sit in an internal buffer and
+# are lost entirely if the process is killed or dies abnormally before an
+# orderly flush, instead of reaching the log as the run happens (observed
+# live: several real runs here produced an empty log for this reason).
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+NO_COLOR = not sys.stdout.isatty() or os.environ.get("NO_COLOR")
+
+
+class C:
+    RESET = "" if NO_COLOR else "\033[0m"
+    BOLD = "" if NO_COLOR else "\033[1m"
+    DIM = "" if NO_COLOR else "\033[2m"
+    RED = "" if NO_COLOR else "\033[31m"
+    GREEN = "" if NO_COLOR else "\033[32m"
+    YELLOW = "" if NO_COLOR else "\033[33m"
+    BLUE = "" if NO_COLOR else "\033[34m"
+    CYAN = "" if NO_COLOR else "\033[36m"
+
+
+def ts() -> str:
+    return time.strftime("%H:%M:%S")
+
+
+def title(msg: str) -> None:
+    print(f"\n{C.BOLD}{C.BLUE}==[{ts()}] {msg}{C.RESET}")
+
+
+def log(msg: str) -> None:
+    print(f"{C.DIM}[{ts()}] ·{C.RESET} {msg}")
+
+
+def ok(msg: str) -> None:
+    print(f"{C.GREEN}[{ts()}] OK{C.RESET}   {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"{C.YELLOW}[{ts()}] WARN{C.RESET} {msg}")
+
+
+def err(msg: str) -> None:
+    print(f"{C.RED}[{ts()}] ERR{C.RESET}  {msg}", file=sys.stderr)
+
+
+def skipped_scope(msg: str) -> None:
+    print(f"{C.CYAN}[{ts()}] SCOPE{C.RESET} {msg}")
+
+
+# ============================================================================
+# Result tracking
+# ============================================================================
+
+BAD_STATES = {"FAIL", "TIMEOUT"}
+
+
+@dataclass
+class StepResult:
+    name: str
+    status: str  # OK, PARTIAL, FAIL, SKIP, TIMEOUT
+    duration: float = 0.0
+    detail: str = ""
+    count: Optional[int] = None
+    processed: Optional[int] = None
+    discovered: Optional[int] = None
+    truncated: bool = False
+    out_of_scope_dropped: int = 0
+
+
+@dataclass
+class RunResult:
+    name: str
+    rc: int
+    stdout: str
+    stderr: str
+    elapsed: float
+    timed_out: bool
+
+    @property
+    def ok(self) -> bool:
+        return self.rc == 0 and not self.timed_out
+
+
+# ============================================================================
+# Context
+# ============================================================================
+
+class Ctx:
+    def __init__(self, args: argparse.Namespace, domain: str, workdir: Path):
+        self.args = args
+        self.domain = domain.lower().strip().rstrip(".")
+        self.workdir = workdir
+        self.mode = args.mode
+        self.results: list[StepResult] = []
+        self.results_by_tag: dict[str, StepResult] = {}
+        self.out_of_scope_total = 0
+        self.ckpt_dir = workdir / ".recon_state"
+        self.oos_file = workdir / "out_of_scope_skipped.txt"
+        self.master_log = workdir / "master.log"
+        self.deny = [d.strip().lower().rstrip(".") for d in (args.deny or "").split(",") if d.strip()]
+        # De-duplicate out-of-scope records: many steps re-derive the same
+        # out-of-scope URLs, so a plain append inflated both the file and the
+        # "blocked" total with duplicates. Preload what a previous (resumed) run
+        # already wrote so the count stays a true UNIQUE all-time total.
+        self._oos_lock = threading.Lock()
+        self._oos_seen: set[str] = set(read_lines(self.oos_file)) if self.oos_file.exists() else set()
+
+    def in_scope(self, host: str) -> bool:
+        """Apex-or-subdomain match, minus any explicitly denied host/suffix
+        (e.g. program-excluded assets like employeefeedback.tesla.com)."""
+        h = (host or "").strip().lower().rstrip(".")
+        if not in_scope(h, self.domain):
+            return False
+        return not any(h == d or h.endswith("." + d) for d in self.deny)
+
+    def tool_timeout(self, multiplier: float = 1.0) -> int:
+        """A per-tool-call timeout, scaled off --timeout like before, but
+        always kept a safety margin below --step-timeout.
+
+        Found live: a step that set its own per-tool timeout equal to (or
+        above) --step-timeout raced the step-level guard - whichever fired
+        first, there was no guarantee which of the two timeout paths actually
+        tore down the subprocess. Capping every per-tool timeout below the
+        step budget makes this call's own verified kill_proc_tree() path the
+        one that reliably fires first, with the step-level guard as a pure
+        backstop for the (now rare) case of a step hanging outside any single
+        tool call.
+        """
+        base = int(self.args.timeout * multiplier)
+        cap = max(10, self.args.step_timeout - 30)
+        return max(10, min(base, cap))
+
+    def path(self, *parts: str) -> Path:
+        p = self.workdir.joinpath(*parts)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def log_line(self, msg: str) -> None:
+        with open(self.master_log, "a") as f:
+            f.write(msg + "\n")
+
+    def record(self, r: StepResult) -> None:
+        self.results.append(r)
+        icon = {"OK": "OK", "PARTIAL": "PARTIAL", "FAIL": "FAIL",
+                "SKIP": "SKIP", "TIMEOUT": "TIMEOUT"}[r.status]
+        extra = ""
+        if r.processed is not None and r.discovered is not None:
+            extra = f" ({r.processed}/{r.discovered} processed"
+            extra += ", truncated" if r.truncated else ""
+            extra += ")"
+        if r.out_of_scope_dropped:
+            extra += f" [{r.out_of_scope_dropped} out-of-scope skipped]"
+        fn = {"OK": ok, "PARTIAL": warn, "FAIL": err, "SKIP": warn, "TIMEOUT": err}[r.status]
+        fn(f"{r.name}: {icon} ({r.duration:.1f}s){extra} {r.detail}".rstrip())
+        self.log_line(f"{r.name}\t{r.status}\t{r.duration:.1f}s\t{r.detail}")
+
+    def record_oos(self, dropped: list[str]) -> None:
+        if not dropped:
+            return
+        with self._oos_lock:
+            # Dedup both ACROSS calls (against _oos_seen) AND WITHIN this call:
+            # a single scope_filter batch routinely contains the same off-scope
+            # URL many times (e.g. an XML-namespace URI repeated across every
+            # crawled JS file), so adding each to _oos_seen as we go is what
+            # keeps the file and the counter unique - checking the whole list
+            # against the pre-call set alone would still write every in-batch
+            # duplicate.
+            new = []
+            for d in dropped:
+                if d not in self._oos_seen:
+                    self._oos_seen.add(d)
+                    new.append(d)
+            if not new:
+                return
+            self.out_of_scope_total += len(new)
+            with open(self.oos_file, "a") as f:
+                for d in new:
+                    f.write(d + "\n")
+
+
+def have(tool: str) -> bool:
+    return shutil.which(tool) is not None
+
+
+def sanitize_name(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]", "_", name)
+
+
+def host_of(url: str) -> str:
+    if "://" not in url:
+        return url.split("/")[0].split(":")[0]
+    h = url.split("://", 1)[1]
+    h = h.split("/", 1)[0]
+    h = h.split("@")[-1]
+    h = h.split(":")[0]
+    return h
+
+
+def randstr(n: int = 12) -> str:
+    return "".join(random.choices(string.ascii_lowercase + string.digits, k=n))
+
+
+_URL_LINE_RE = re.compile(r"^https?://\S+$")
+
+
+def clean_urls(lines: Iterable[str]) -> list[str]:
+    """Keep only lines that ARE a URL, not lines that merely CONTAIN one.
+
+    This is the general-case fix for the findomain/katana-style banner-
+    pollution bug: bug.sh (and this script's own first draft) trusted any
+    line matching a URL-ish regex as real data, so a progress line like
+    '[*] Scanning 0/1: http://target:8080' got counted as a discovered URL
+    just because a URL substring happened to be in it.
+    """
+    return [ln.strip() for ln in lines if _URL_LINE_RE.match(ln.strip())]
+
+
+def read_lines(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return [ln.strip() for ln in path.read_text(errors="ignore").splitlines() if ln.strip()]
+
+
+def write_lines(path: Path, lines: Iterable[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + ("\n" if lines else ""))
+
+
+def append_lines(path: Path, lines: Iterable[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        for ln in lines:
+            f.write(ln + "\n")
+
+
+# ============================================================================
+# CRITICAL FIX: real scope guard
+# ============================================================================
+
+def in_scope(host: str, apex: str) -> bool:
+    """True only if host IS apex or a real subdomain of apex."""
+    host = (host or "").strip().lower().rstrip(".")
+    apex = (apex or "").strip().lower().rstrip(".")
+    if not host or not apex:
+        return False
+    return host == apex or host.endswith("." + apex)
+
+
+def scope_filter(ctx: Ctx, lines: list[str]) -> tuple[list[str], list[str]]:
+    """Split lines (URLs or bare hosts) into (in_scope, out_of_scope)."""
+    keep, drop = [], []
+    for ln in lines:
+        h = host_of(ln) if "://" in ln else ln
+        (keep if ctx.in_scope(h) else drop).append(ln)
+    ctx.record_oos(drop)
+    return keep, drop
+
+
+# ============================================================================
+# HIGH FIX: real process runner - real timeouts, real failure detection,
+# never raises / never kills the whole run.
+# ============================================================================
+
+# Every Popen this script starts is tracked here for as long as it's alive,
+# regardless of which thread started it (a step may fan out its own
+# per-host checks across ctx.args.concurrency worker threads). This lets
+# step_timeout_guard() actually kill whatever a hung step left running
+# instead of just abandoning the step's thread - previously, a step-level
+# timeout gave up waiting on the thread but never touched its subprocess,
+# so a hung tool kept running (and sending real traffic) indefinitely.
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
+
+
+def _track_proc(p: subprocess.Popen) -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(p)
+
+
+def _untrack_proc(p: subprocess.Popen) -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.discard(p)
+
+
+def _kill_all_tracked(reason: str) -> int:
+    """Verified-kill every still-registered subprocess. Called when a step's
+    own wall-clock budget is exceeded and its thread is being abandoned -
+    without this, abandoning the thread used to leave its subprocess(es)
+    running in the background with nothing left to ever kill them."""
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for p in procs:
+        if p.poll() is None:
+            warn(f"{reason}: force-killing still-running subprocess (pid {p.pid})")
+            kill_proc_tree(p, f"pid-{p.pid}")
+        _untrack_proc(p)
+    return len(procs)
+
+
+def run_capture(cmd: list[str], timeout: Optional[int] = None,
+                 cwd: Optional[Path] = None, input_text: Optional[str] = None) -> RunResult:
+    name = cmd[0] if cmd else "?"
+    # Don't spawn a new subprocess for a step that has already been cancelled by
+    # the step-timeout guard (a queued task picked up after _kill_all_tracked()
+    # would otherwise start a tool that nothing is left to kill).
+    if _cancelled():
+        return RunResult(name, 124, "", "cancelled: step timeout exceeded", 0.0, True)
+    start = time.time()
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(cwd) if cwd else None,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
+    except FileNotFoundError:
+        return RunResult(name, 127, "", f"{name}: command not found", 0.0, False)
+    except Exception as e:
+        return RunResult(name, 1, "", f"{name}: failed to start ({e})", 0.0, False)
+
+    _track_proc(proc)
+    timed_out = False
+    try:
+        out, errt = proc.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        out, errt = kill_proc_tree(proc, name)
+    finally:
+        _untrack_proc(proc)
+    elapsed = time.time() - start
+    rc = 124 if timed_out else proc.returncode
+    return RunResult(name, rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+
+
+def kill_proc_tree(proc: "subprocess.Popen", name: str = "?") -> tuple[str, str]:
+    """Terminate a timed-out subprocess and VERIFY it actually died.
+
+    A tool that caught/ignored SIGTERM (observed live: a nuclei run kept
+    executing against a real target for 7+ minutes after this function's
+    previous version believed it had been killed) must never be assumed
+    dead just because killpg()/communicate() didn't raise - each step is
+    polled for and escalated until the OS confirms the process is gone.
+    """
+    def alive() -> bool:
+        return proc.poll() is None
+
+    # Step 1: SIGTERM the whole process group, give it a few seconds.
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    for _ in range(10):
+        if not alive():
+            break
+        time.sleep(0.5)
+
+    # Step 2: still alive -> SIGKILL, both the group and the process
+    # directly (belt-and-suspenders - killpg alone was once observed to
+    # silently fail to reach the child while reporting no error).
+    if alive():
+        for sig in (signal.SIGKILL,):
+            try:
+                os.killpg(os.getpgid(proc.pid), sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        for _ in range(10):
+            if not alive():
+                break
+            time.sleep(0.5)
+
+    if alive():
+        warn(f"{name}: could not confirm the timed-out process actually terminated "
+             f"(pid {proc.pid}) - it may still be running and sending traffic; check manually")
+
+    try:
+        out, errt = proc.communicate(timeout=5)
+    except Exception:
+        out, errt = "", "timed out; kill signal sent (see warning above for confirmation status)"
+    return out, errt
+
+
+def run_capture_tracked(cmd: list[str], timeout: Optional[int] = None,
+                         cwd: Optional[Path] = None,
+                         progress_path: Optional[Path] = None,
+                         progress_interval: int = 60) -> RunResult:
+    """Like run_capture(), but for a single long-running call across many
+    targets (e.g. nuclei over hundreds of hosts) that would otherwise run
+    silently for hours with zero visibility until it finishes or times out
+    (observed live: a 3-hour nuclei run against Tesla gave no signal at all
+    of whether it was progressing or stuck beyond watching its CPU time).
+
+    stdout/stderr go to real (unlinked) temp files instead of pipes, so they
+    can be read incrementally without racing communicate(); if progress_path
+    is given, a '<elapsed>s, N output line(s) so far' snapshot is appended to
+    it every progress_interval seconds while the process is still alive.
+    """
+    name = cmd[0] if cmd else "?"
+    if _cancelled():
+        return RunResult(name, 124, "", "cancelled: step timeout exceeded", 0.0, True)
+    start = time.time()
+    try:
+        out_tmp = tempfile.TemporaryFile(mode="w+")
+        err_tmp = tempfile.TemporaryFile(mode="w+")
+        proc = subprocess.Popen(
+            cmd, cwd=str(cwd) if cwd else None,
+            stdin=subprocess.DEVNULL, stdout=out_tmp, stderr=err_tmp,
+            text=True, start_new_session=True,
+        )
+    except FileNotFoundError:
+        return RunResult(name, 127, "", f"{name}: command not found", 0.0, False)
+    except Exception as e:
+        return RunResult(name, 1, "", f"{name}: failed to start ({e})", 0.0, False)
+
+    _track_proc(proc)
+    timed_out = False
+    last_snapshot = start
+    while True:
+        if proc.poll() is not None:
+            break
+        now = time.time()
+        if timeout is not None and (now - start) >= timeout:
+            timed_out = True
+            break
+        if progress_path is not None and (now - last_snapshot) >= progress_interval:
+            last_snapshot = now
+            try:
+                out_tmp.flush()
+                out_tmp.seek(0)
+                n_lines = sum(1 for _ in out_tmp)
+                out_tmp.seek(0, 2)
+                with open(progress_path, "a") as pf:
+                    pf.write(f"[{ts()}] {name}: still running, {int(now - start)}s elapsed, "
+                             f"{n_lines} output line(s) so far\n")
+            except Exception:
+                pass
+        time.sleep(min(2, progress_interval))
+
+    if timed_out:
+        # kill_proc_tree()'s own communicate(timeout=5) just waits for exit
+        # here (stdout/stderr are real files, not pipes, so it has nothing
+        # to read) - the actual output is read from out_tmp/err_tmp below.
+        kill_proc_tree(proc, name)
+    else:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    _untrack_proc(proc)
+
+    try:
+        out_tmp.flush()
+        out_tmp.seek(0)
+        out = out_tmp.read()
+    except Exception:
+        out = ""
+    try:
+        err_tmp.flush()
+        err_tmp.seek(0)
+        errt = err_tmp.read()
+    except Exception:
+        errt = ""
+    for f in (out_tmp, err_tmp):
+        try:
+            f.close()
+        except Exception:
+            pass
+
+    elapsed = time.time() - start
+    rc = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
+    return RunResult(name, rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+
+
+def pipe_capture(producer_cmd: list[str], consumer_cmd: list[str],
+                  timeout: Optional[int] = None, cwd: Optional[Path] = None) -> RunResult:
+    """Run producer_cmd | consumer_cmd without a shell."""
+    if _cancelled():
+        return RunResult(consumer_cmd[0] if consumer_cmd else "?", 124, "",
+                         "cancelled: step timeout exceeded", 0.0, True)
+    start = time.time()
+    try:
+        p1 = subprocess.Popen(producer_cmd, cwd=str(cwd) if cwd else None,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, start_new_session=True)
+        p2 = subprocess.Popen(consumer_cmd, cwd=str(cwd) if cwd else None,
+                               stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, start_new_session=True)
+        if p1.stdout:
+            p1.stdout.close()
+    except FileNotFoundError as e:
+        return RunResult(consumer_cmd[0], 127, "", str(e), 0.0, False)
+    _track_proc(p1)
+    _track_proc(p2)
+    timed_out = False
+    try:
+        out, errt = p2.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        kill_proc_tree(p1, producer_cmd[0])
+        out, errt = kill_proc_tree(p2, consumer_cmd[0])
+    finally:
+        _untrack_proc(p1)
+        _untrack_proc(p2)
+    p1.wait(timeout=5) if not timed_out else None
+    elapsed = time.time() - start
+    rc = 124 if timed_out else p2.returncode
+    return RunResult(consumer_cmd[0], rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+
+
+# Known banner / progress-narration lines that some tools print to stdout
+# with no "-silent"/"-q" equivalent strong enough to suppress them fully.
+# These are stripped before anything downstream counts "lines == results".
+_BANNER_PATTERNS: dict[str, list[re.Pattern]] = {
+    "findomain": [re.compile(r"^(target|searching|the subdomain|resolving|enumerating)\b", re.I)],
+    "naabu": [re.compile(r"^(projectdiscovery|_+$|\s*/.*\\.*$)", re.I)],
+    "rustscan": [re.compile(r"^(real quick scanner|fastest sock|rustscan)\b", re.I)],
+}
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def clean_tool_lines(tool: str, text: str) -> list[str]:
+    patterns = _BANNER_PATTERNS.get(tool, [])
+    out = []
+    for ln in strip_ansi(text).splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if any(p.search(s) for p in patterns):
+            continue
+        out.append(s)
+    return out
+
+
+# A per-step cancellation token, propagated to every worker thread (the step's
+# own thread AND any ThreadPoolExecutor it spawns via make_pool()) through the
+# executor initializer. Without it, _kill_all_tracked() only ever stopped
+# subprocess-based steps; the pure-Python http_fetch steps (CORS, NoSQLi,
+# traversal, cache, enrichment/deep-secret fetches, open-redirect) spawn no
+# subprocess, so a step-timeout left their worker threads issuing real HTTP
+# requests in the background AND writing files / mutating ctx AFTER the step was
+# already recorded TIMEOUT and the next step had begun. Each step gets a FRESH
+# token; a timed-out step's token stays set forever (its own threads keep seeing
+# it and bail out), while the next step's workers are created with a new, unset
+# token - so cancelling one step never cancels the next, and a later step never
+# un-cancels an abandoned one.
+_worker_tok = threading.local()
+
+
+def _init_worker_token(token) -> None:
+    _worker_tok.cancel = token
+
+
+def _current_token():
+    return getattr(_worker_tok, "cancel", None)
+
+
+def _cancelled() -> bool:
+    tok = _current_token()
+    return tok is not None and tok.is_set()
+
+
+def make_pool(max_workers: int) -> cf.ThreadPoolExecutor:
+    """A ThreadPoolExecutor whose workers inherit the current step's cancel
+    token, so http_fetch() short-circuits inside them the instant the step's
+    wall-clock budget is blown (instead of running on in the background)."""
+    tok = _current_token()
+    if tok is not None:
+        return cf.ThreadPoolExecutor(max_workers=max_workers,
+                                     initializer=_init_worker_token, initargs=(tok,))
+    return cf.ThreadPoolExecutor(max_workers=max_workers)
+
+
+def step_timeout_guard(fn: Callable, timeout: int, *a, **kw):
+    """Run a step function with a hard wall-clock timeout so one slow step
+    can't eat the whole run (example.com's 10-minute subfinder pass).
+
+    Three things that must all hold for "hard" to actually mean hard, found
+    only by tracing real runs that ran past their budget:
+      1. `with ThreadPoolExecutor(...) as ex:` calls shutdown(wait=True) on
+         exit - so even after catching TimeoutError here, returning from
+         this function used to block until the abandoned thread *actually*
+         finished on its own, which defeats the entire point of a wall-clock
+         cap. shutdown(wait=False) lets this function return the instant we
+         decide to give up, instead of silently re-waiting for the same
+         thing we just timed out on.
+      2. Giving up on the thread doesn't touch whatever subprocess it
+         started - _kill_all_tracked() verified-kills it instead of leaving
+         it running in the background with nothing left to stop it.
+      3. ...and the steps that start NO subprocess (pure http_fetch over a
+         thread pool) are stopped too: the step runs inside this guard's own
+         worker, which carries a cancel token; setting the token makes every
+         in-flight/queued http_fetch for this step return immediately, and
+         make_pool() hands that same token to the step's nested pools.
+    """
+    token = threading.Event()
+    ex = cf.ThreadPoolExecutor(max_workers=1, initializer=_init_worker_token, initargs=(token,))
+    fut = ex.submit(fn, *a, **kw)
+    try:
+        result = fut.result(timeout=timeout)
+        ex.shutdown(wait=False)
+        return result, False
+    except cf.TimeoutError:
+        token.set()   # stop this step's pure-Python http_fetch workers
+        _kill_all_tracked(f"{getattr(fn, '__name__', 'step')} exceeded {timeout}s step-timeout")
+        ex.shutdown(wait=False)
+        return None, True
+
+
+# ============================================================================
+# HTTP helper (no shell curl calls needed for the active-probe steps -
+# also makes scope-checking and redirect-following explicit and auditable)
+# ============================================================================
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+class _ScopeRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but only to in-scope hosts. A 3xx that points at an
+    out-of-scope host is NOT followed (urllib returns the 3xx response as-is),
+    so the apex's own robots/sitemap/openapi probes can never be bounced into
+    issuing a request to an out-of-scope host - the invariant the rest of the
+    pipeline relies on: 'out-of-scope hosts are never requested'."""
+
+    def __init__(self, scope_check):
+        super().__init__()
+        self._scope_check = scope_check
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # newurl is already absolute here (urllib urljoin's it before this call)
+        if not self._scope_check(host_of(newurl)):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_SSL_CTX = ssl.create_default_context()
+_SSL_CTX.check_hostname = False
+_SSL_CTX.verify_mode = ssl.CERT_NONE
+
+
+@dataclass
+class Fetch:
+    status: int
+    headers: dict
+    body: bytes
+    error: Optional[str] = None
+
+
+def http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
+                data: Optional[bytes] = None, timeout: int = 10,
+                allow_redirects: bool = False, max_body: int = 2_000_000,
+                scope_check: Optional[Callable[[str], bool]] = None) -> Fetch:
+    # Honour the current step's wall-clock budget: once step_timeout_guard() has
+    # cancelled this step, every remaining fetch returns at once instead of
+    # continuing to hit the target from an abandoned background thread.
+    if _cancelled():
+        return Fetch(0, {}, b"", error="cancelled: step timeout exceeded")
+    # Defensive guard: a tool's progress/banner noise that leaked past
+    # clean_tool_lines() (or stray junk from a regex extraction) must never
+    # reach urllib as a "URL" - that raises an uncaught ValueError deep
+    # inside urllib instead of a handled Fetch(error=...).
+    if not isinstance(url, str) or not re.match(r"^https?://[^\s]+$", url):
+        return Fetch(0, {}, b"", error=f"not a fetchable URL: {url!r}")
+    # When a scope predicate is supplied, never even issue the initial request to
+    # an out-of-scope host (and, below, never follow a redirect to one either).
+    if scope_check is not None and not scope_check(host_of(url)):
+        return Fetch(0, {}, b"", error=f"refused: out-of-scope host {host_of(url)!r}")
+    hdrs = {"User-Agent": "bugscan/1.0 (authorized-recon)"}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    handlers = [urllib.request.HTTPSHandler(context=_SSL_CTX)]
+    if not allow_redirects:
+        handlers.append(_NoRedirect())
+    elif scope_check is not None:
+        handlers.append(_ScopeRedirect(scope_check))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        resp = opener.open(req, timeout=timeout)
+        body = resp.read(max_body)
+        return Fetch(resp.status, dict(resp.headers.items()), body)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(max_body)
+        except Exception:
+            body = b""
+        return Fetch(e.code, dict((e.headers or {}).items()), body)
+    except Exception as e:
+        return Fetch(0, {}, b"", error=str(e))
+
+
+# ============================================================================
+# Secret / sensitive-data regex (ported 1:1 from bug.sh's patterns)
+# ============================================================================
+
+SECRET_PATTERNS: dict[str, re.Pattern] = {
+    "aws_access_key": re.compile(r"AKIA[0-9A-Z]{16}"),
+    "aws_secret_key": re.compile(r"(?i)aws(.{0,20})?(secret|sk|access)?.{0,20}key[\"':=\s]{1,6}([A-Za-z0-9/+=]{40})"),
+    "gcp_api_key": re.compile(r"AIza[0-9A-Za-z\-_]{35}"),
+    "slack_token": re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,48}"),
+    "stripe_live_key": re.compile(r"sk_live_[0-9a-zA-Z]{24,}"),
+    "github_pat": re.compile(r"gh[opsru]_[A-Za-z0-9]{36,250}"),
+    "sendgrid_key": re.compile(r"SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"),
+    "jwt_like": re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{10,}\.[A-Za-z0-9._-]{10,}"),
+    "s3_bucket_url": re.compile(r"https?://[a-z0-9.-]+\.s3\.amazonaws\.com[^\"\s]+|s3://[^\"\s]+"),
+    "gcs_bucket_url": re.compile(r"https?://storage\.googleapis\.com/[^\"\s]+|gs://[^\"\s]+"),
+    "azure_blob_url": re.compile(r"https?://[a-z0-9]{3,24}\.blob\.core\.windows\.net/[^\"\s]+"),
+    "postgres_uri": re.compile(r"postgres(?:ql)?://[^\"\s]+"),
+    "mongodb_uri": re.compile(r"mongodb(?:\+srv)?://[^\"\s]+"),
+    "mysql_uri": re.compile(r"mysql://[^\"\s]+"),
+    "amqp_uri": re.compile(r"amqp://[^\"\s]+"),
+    "private_key_block": re.compile(
+        r"-----BEGIN (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----[\s\S]+?-----END (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----"
+    ),
+}
+
+# These are *shape* matches, not confirmed secrets - they still need human
+# triage, but at least they are now only ever taken from in-scope hosts.
+LOW_CONFIDENCE = {"jwt_like", "gcp_api_key"}
+
+
+def scan_secrets(text: str) -> dict[str, list[str]]:
+    hits: dict[str, list[str]] = {}
+    for name, pat in SECRET_PATTERNS.items():
+        found = sorted(set(m if isinstance(m, str) else m[0] for m in pat.findall(text)))
+        if found:
+            hits[name] = found
+    return hits
+
+
+# ============================================================================
+# Tool-name resolution: must match whatever tools_fixed.py *actually*
+# installed, not bug.sh's old (wrong) assumptions.
+#
+# tools_fixed.py normalizes most Python-repo launchers to a clean, no-suffix
+# command (paramspider, secretfinder, waymore, ...) via its PY_BIN dict -
+# but that dict is itself missing entries for a few tools (jwt_tool, Corsy,
+# LinkFinder), so *those* fall back to being installed with their raw
+# script name, ".py" suffix included (confirmed live: jwt_tool.py, corsy.py,
+# linkfinder.py). Rather than hardcode one assumption, try both forms so
+# bugscan.py keeps working whichever way a given install normalized them.
+# ============================================================================
+
+BIN_CANDIDATES = {
+    "paramspider": ["paramspider", "paramspider.py"],
+    "corsy": ["corsy", "corsy.py"],
+    "linkfinder": ["linkfinder", "linkfinder.py"],
+    "jwt_tool": ["jwt_tool", "jwt_tool.py"],
+    "secretfinder": ["secretfinder", "secretfinder.py", "SecretFinder.py"],
+}
+
+
+def resolve_bin(key: str) -> Optional[str]:
+    for name in BIN_CANDIDATES[key]:
+        if have(name):
+            return name
+    return None
+
+
+# ============================================================================
+# Steps
+# ============================================================================
+
+def step_nmap(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    out_dir = ctx.path("port_scanning", "placeholder").parent
+    ips: list[str] = []
+    try:
+        infos = socket.getaddrinfo(ctx.domain, None)
+        ips = sorted({i[4][0] for i in infos})
+    except socket.gaierror as e:
+        return StepResult("nmap", "FAIL", time.time() - t0, detail=f"DNS resolution failed: {e}")
+
+    if not have("nmap"):
+        return StepResult("nmap", "SKIP", time.time() - t0, detail="nmap not installed")
+
+    targets_file = out_dir / "targets_ips.txt"
+    write_lines(targets_file, ips)
+    cmd = ["nmap", "-sV", "-sC", "-T4", "-Pn", "-oA", str(out_dir / "nmap_initial"),
+           "-iL", str(targets_file)] if ips else \
+          ["nmap", "-sV", "-sC", "-T4", "-Pn", "-oA", str(out_dir / "nmap_initial"), ctx.domain]
+    r = run_capture(cmd, timeout=ctx.tool_timeout(3))
+
+    gnmap = out_dir / "nmap_initial.gnmap"
+    text = gnmap.read_text(errors="ignore") if gnmap.exists() else ""
+    full_text = text + "\n" + r.stdout + "\n" + r.stderr
+
+    # HIGH FIX: a non-empty output file used to be treated as success even
+    # when nmap itself reported it could not actually scan anything.
+    fail_signatures = ["couldn't open a raw socket", "quitting!", "0 hosts up",
+                        "failed to resolve", "note: host seems down"]
+    hit = next((s for s in fail_signatures if s in full_text.lower()), None)
+    ports_found = "open" in text.lower() or "Ports:" in text
+
+    if r.timed_out:
+        return StepResult("nmap", "TIMEOUT", time.time() - t0, detail="nmap exceeded timeout")
+    if hit and not ports_found:
+        return StepResult("nmap", "FAIL", time.time() - t0,
+                           detail=f"nmap ran but reported a real failure: '{hit}'")
+    if r.rc != 0 and not ports_found:
+        return StepResult("nmap", "FAIL", time.time() - t0, detail=f"nmap exit code {r.rc}: {r.stderr[:200]}")
+    return StepResult("nmap", "OK", time.time() - t0, detail=f"{len(ips)} IP(s) scanned")
+
+
+def step_subdomains(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    # The apex itself is always in scope and should always be a candidate,
+    # even on a private/intranet target with no public CT-log or passive-API
+    # footprint (bug.sh relied entirely on external tools happening to
+    # surface it, which silently fails the whole run on such targets).
+    found: set[str] = {ctx.domain}
+    notes = []
+
+    if have("subfinder"):
+        r = run_capture(["subfinder", "-d", ctx.domain, "-all", "-silent"], timeout=ctx.tool_timeout())
+        found.update(ln.strip().lower() for ln in r.stdout.splitlines() if ln.strip())
+        notes.append(f"subfinder:{'ok' if r.ok else 'fail'}")
+    else:
+        notes.append("subfinder:missing")
+
+    if have("findomain"):
+        # -q suppresses findomain's own progress narration (the bug.sh
+        # "subdomain count = 18 when real count = 0" bug came from not
+        # using this flag).
+        r = run_capture(["findomain", "-t", ctx.domain, "-q"], timeout=ctx.tool_timeout())
+        for ln in clean_tool_lines("findomain", r.stdout):
+            found.add(ln.lower())
+        notes.append(f"findomain:{'ok' if r.ok else 'fail'}")
+    else:
+        notes.append("findomain:missing")
+
+    if have("assetfinder"):
+        r = run_capture(["assetfinder", "--subs-only", ctx.domain], timeout=ctx.tool_timeout())
+        found.update(ln.strip().lower() for ln in r.stdout.splitlines() if ln.strip())
+        notes.append(f"assetfinder:{'ok' if r.ok else 'fail'}")
+    else:
+        notes.append("assetfinder:missing")
+
+    # crt.sh passive certificate transparency lookup (no API key needed).
+    # crt.sh returns one big JSON array; for a large domain its full body is well
+    # over the default 2 MB cap, and a truncated array fails json.loads() wholesale
+    # (silently losing EVERY crt.sh subdomain - the opposite of what this primary
+    # passive source is here for, and exactly on the large targets it matters most
+    # for). Read up to a generous bound instead, and give it a little longer.
+    fetch = http_fetch(f"https://crt.sh/?q=%25.{ctx.domain}&output=json", timeout=30,
+                       allow_redirects=True, max_body=64_000_000)
+    if fetch.status == 200 and fetch.body:
+        try:
+            for row in json.loads(fetch.body):
+                name = row.get("name_value", "")
+                for n in name.split("\n"):
+                    n = n.strip().lower().lstrip("*.")
+                    if n:
+                        found.add(n)
+            notes.append("crt.sh:ok")
+        except Exception:
+            notes.append("crt.sh:parse-error")
+    else:
+        notes.append("crt.sh:fail")
+
+    cleaned = sorted({h for h in found if ctx.in_scope(h)})
+    dropped = sorted(found - set(cleaned))
+    ctx.record_oos([f"subdomain-enum: {d} (not under {ctx.domain})" for d in dropped])
+
+    write_lines(ctx.path("subdomains", "all_candidates.txt"), sorted(found))
+    write_lines(ctx.path("subdomains", "cleaned_subdomains.txt"), cleaned)
+
+    if not cleaned:
+        return StepResult("subdomain-enum", "FAIL", time.time() - t0,
+                           detail="no in-scope subdomains found; " + ", ".join(notes))
+    return StepResult("subdomain-enum", "OK", time.time() - t0,
+                       count=len(cleaned), detail=", ".join(notes))
+
+
+def step_liveness(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    cleaned = read_lines(ctx.path("subdomains", "cleaned_subdomains.txt"))
+    if not cleaned:
+        return StepResult("liveness", "SKIP", time.time() - t0, detail="no subdomains to probe")
+
+    alive: set[str] = set()
+    httpx_bin = "httpx" if have("httpx") else ("httpx-toolkit" if have("httpx-toolkit") else None)
+    ports = "80,8080,8000,8888,443,8443,9000,9080,9090,9443"
+
+    if httpx_bin:
+        cmd = [httpx_bin, "-silent", "-ports", ports]
+        if httpx_bin == "httpx":
+            cmd += ["-threads", str(ctx.args.httpx_threads)]
+        r = run_capture(cmd, timeout=ctx.tool_timeout(), input_text="\n".join(cleaned))
+        for ln in r.stdout.splitlines():
+            ln = ln.strip()
+            if ln:
+                alive.add(ln)
+    else:
+        warn("neither httpx nor httpx-toolkit found; falling back to a plain TCP/HTTP check")
+        for h in cleaned:
+            for scheme, port in (("https", 443), ("http", 80)):
+                f = http_fetch(f"{scheme}://{h}", timeout=5, allow_redirects=False)
+                if f.status and f.status != 0:
+                    alive.add(f"{scheme}://{h}")
+                    break
+
+    if have("httprobe"):
+        r = run_capture(["httprobe", "-p", ports], timeout=ctx.tool_timeout(), input_text="\n".join(cleaned))
+        for ln in r.stdout.splitlines():
+            ln = ln.strip()
+            if ln:
+                alive.add(ln)
+
+    write_lines(ctx.path("subdomains", "subdomains_alive.txt"), sorted(alive))
+    if not alive:
+        return StepResult("liveness", "FAIL", time.time() - t0, detail="nothing responded")
+    return StepResult("liveness", "OK", time.time() - t0, count=len(alive))
+
+
+def step_profile_visual(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    alive_file = ctx.path("subdomains", "subdomains_alive.txt")
+    alive = read_lines(alive_file)
+    notes = []
+
+    if have("puredns"):
+        cleaned_file = ctx.path("subdomains", "cleaned_subdomains.txt")
+        r = run_capture(["puredns", "resolve", str(cleaned_file)], timeout=ctx.tool_timeout())
+        write_lines(ctx.path("subdomains", "resolved.txt"), r.stdout.splitlines())
+        notes.append("puredns:ok" if r.ok else "puredns:fail")
+    else:
+        notes.append("puredns:missing")
+
+    httpx_bin = "httpx" if have("httpx") else ("httpx-toolkit" if have("httpx-toolkit") else None)
+    if httpx_bin and alive:
+        cmd = [httpx_bin, "-silent", "-status-code", "-title", "-tech-detect", "-server", "-content-length"] \
+            if httpx_bin == "httpx" else [httpx_bin]
+        r = run_capture(cmd, timeout=ctx.tool_timeout(), input_text="\n".join(alive))
+        write_lines(ctx.path("subdomains", "httpx_profile.txt"), r.stdout.splitlines())
+        notes.append("httpx-profile:ok" if r.ok else "httpx-profile:fail")
+    else:
+        notes.append("httpx-profile:skipped")
+
+    if have("aquatone") and alive:
+        r = run_capture(["aquatone"], timeout=ctx.tool_timeout(2), input_text="\n".join(alive),
+                         cwd=ctx.path("visual_recon", "x").parent)
+        notes.append("aquatone:ok" if r.ok else f"aquatone:fail({r.rc})")
+    else:
+        notes.append("aquatone:skipped")
+
+    return StepResult("profile-visual", "OK", time.time() - t0, detail=", ".join(notes))
+
+
+def step_ports(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    alive_file = ctx.path("subdomains", "subdomains_alive.txt")
+    notes = []
+    # naabu wants bare hosts/IPs, not full "http://host:port" URLs (passing
+    # the alive-URLs file straight through, as bug.sh's naabu call did
+    # further down the parameter pipeline, makes naabu reject every target).
+    alive_hosts = sorted({host_of(u) for u in read_lines(alive_file)}) if alive_file.exists() else []
+    hosts_file = ctx.path("subdomains", "alive_hosts.txt")
+    write_lines(hosts_file, alive_hosts)
+    if have("naabu") and alive_hosts:
+        r = run_capture(["naabu", "-list", str(hosts_file), "-top-ports", "1000", "-silent",
+                          "-c", str(ctx.args.naabu_concurrency)], timeout=ctx.tool_timeout(2))
+        lines = clean_tool_lines("naabu", r.stdout)
+        write_lines(ctx.path("port_scanning", "naabu.txt"), lines)
+        notes.append(f"naabu:{len(lines)} results" if r.ok else "naabu:fail")
+    else:
+        notes.append("naabu:skipped")
+
+    if have("rustscan"):
+        r = run_capture(["rustscan", "-a", ctx.domain, "--ulimit", "5000"], timeout=ctx.tool_timeout(2))
+        # rustscan's startup banner is ASCII art + links with no stable text
+        # pattern a denylist can reliably catch; its real signal lines always
+        # look like "Open <host>:<port>", so allowlist that shape instead.
+        lines = [ln.strip() for ln in r.stdout.splitlines() if re.match(r"^Open\s+\S+:\d+$", ln.strip())]
+        write_lines(ctx.path("port_scanning", "rustscan.txt"), lines)
+        notes.append(f"rustscan:{len(lines)} results" if r.ok else "rustscan:fail")
+    else:
+        notes.append("rustscan:skipped")
+
+    return StepResult("ports", "OK", time.time() - t0, detail=", ".join(notes))
+
+
+def step_dirs(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    if not have("feroxbuster"):
+        return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail="feroxbuster not installed")
+
+    wordlist = "/usr/share/wordlists/dirbuster/directory-list-lowercase-2.3-medium.txt"
+    if not Path(wordlist).exists():
+        return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail=f"wordlist missing: {wordlist}")
+
+    r = run_capture(["feroxbuster", "-u", f"https://{ctx.domain}", "--silent", "-d", "6", "-w", wordlist],
+                     timeout=ctx.tool_timeout(3))
+    lines = sorted(set(ln.strip() for ln in r.stdout.splitlines() if ln.strip()))
+    write_lines(ctx.path("directories.txt"), lines)
+    if r.timed_out:
+        return StepResult("dir-fuzz", "PARTIAL", time.time() - t0, count=len(lines), detail="timed out, partial results kept")
+    return StepResult("dir-fuzz", "OK", time.time() - t0, count=len(lines))
+
+
+def step_params(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    alive = read_lines(ctx.path("subdomains", "subdomains_alive.txt"))
+    all_params: set[str] = set()
+    notes = []
+
+    if have("waybackurls") and alive:
+        r = run_capture(["waybackurls"], timeout=ctx.tool_timeout(), input_text="\n".join(alive))
+        all_params.update(clean_urls(r.stdout.splitlines()))
+        notes.append("waybackurls:ok" if r.ok else "waybackurls:fail")
+
+    if have("gau"):
+        r = run_capture(["gau", ctx.domain], timeout=ctx.tool_timeout())
+        all_params.update(clean_urls(r.stdout.splitlines()))
+        notes.append("gau:ok" if r.ok else "gau:fail")
+    else:
+        notes.append("gau:missing")
+
+    if have("gauplus"):
+        r = run_capture(["gauplus", ctx.domain], timeout=ctx.tool_timeout())
+        all_params.update(clean_urls(r.stdout.splitlines()))
+        notes.append("gauplus:ok" if r.ok else "gauplus:fail")
+
+    if have("hakrawler") and alive:
+        r = run_capture(["hakrawler", "-d", "2", "-subs"], timeout=ctx.tool_timeout(),
+                         input_text=f"https://{ctx.domain}")
+        all_params.update(clean_urls(r.stdout.splitlines()))
+        notes.append("hakrawler:ok" if r.ok else "hakrawler:fail")
+
+    if have("arjun") and alive:
+        with make_pool(ctx.args.concurrency) as ex:
+            def run_arjun(url):
+                return run_capture(["arjun", "-u", url, "-oT", "/dev/stdout"], timeout=30)
+            futs = {ex.submit(run_arjun, u): u for u in alive[: ctx.args.limit or len(alive)]}
+            for fut in cf.as_completed(futs):
+                r = fut.result()
+                all_params.update(clean_urls(r.stdout.splitlines()))
+        notes.append("arjun:ok")
+    else:
+        notes.append("arjun:skipped")
+
+    in_scope_params, dropped = scope_filter(ctx, sorted(all_params))
+    write_lines(ctx.path("parameter_files", "all_parameters_raw.txt"), sorted(all_params))
+    write_lines(ctx.path("parameter_files", "all_parameters.txt"), in_scope_params)
+
+    if not in_scope_params:
+        return StepResult("params", "FAIL", time.time() - t0, detail="no in-scope parameters/URLs collected; " + ", ".join(notes))
+    return StepResult("params", "OK", time.time() - t0, count=len(in_scope_params),
+                       out_of_scope_dropped=len(dropped), detail=", ".join(notes))
+
+
+def _fetch_robots_sitemaps(ctx: Ctx) -> list[str]:
+    urls = []
+    for p in ("/robots.txt", "/sitemap.xml", "/sitemap_index.xml"):
+        for scheme in ("https", "http"):
+            u = f"{scheme}://{ctx.domain}{p}"
+            f = http_fetch(u, timeout=10, allow_redirects=True, scope_check=ctx.in_scope)
+            if 200 <= f.status < 300:
+                body = f.body.decode(errors="ignore")
+                urls.append(u)
+                urls += re.findall(r'https?://[^"\s<]+', body)
+    return clean_urls(urls)
+
+
+def _fetch_openapi_swagger(ctx: Ctx) -> list[str]:
+    urls = []
+    candidates = ["/swagger.json", "/swagger/v1/swagger.json", "/v2/api-docs", "/v3/api-docs",
+                  "/openapi.json", "/.well-known/openapi.json", "/api-docs", "/docs", "/redoc"]
+    for p in candidates:
+        for scheme in ("https", "http"):
+            u = f"{scheme}://{ctx.domain}{p}"
+            f = http_fetch(u, timeout=10, allow_redirects=True, scope_check=ctx.in_scope)
+            if 200 <= f.status < 300:
+                body = f.body.decode(errors="ignore")
+                urls += re.findall(r'https?://[^"\s]+', body)
+    return clean_urls(urls)
+
+
+def step_enrichment(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    params_file = ctx.path("parameter_files", "all_parameters.txt")
+    alive_file = ctx.path("subdomains", "subdomains_alive.txt")
+    all_params = set(read_lines(params_file))
+    notes = []
+
+    robots_urls = _fetch_robots_sitemaps(ctx)
+    kept, dropped = scope_filter(ctx, robots_urls)
+    all_params.update(kept)
+    notes.append(f"robots/sitemaps:+{len(kept)}")
+
+    # light secrets sweep over whatever is already collected, scope-safe
+    sample = sorted(all_params)[: ctx.args.limit] if ctx.args.limit else sorted(all_params)
+    secrets_hits: dict[str, list[str]] = {}
+
+    def fetch_and_scan(u):
+        f = http_fetch(u, timeout=10, allow_redirects=False)
+        if f.body:
+            return scan_secrets(f.body.decode(errors="ignore"))
+        return {}
+
+    with make_pool(ctx.args.concurrency) as ex:
+        for res in ex.map(fetch_and_scan, sample):
+            for k, v in res.items():
+                secrets_hits.setdefault(k, []).extend(v)
+    for k in secrets_hits:
+        secrets_hits[k] = sorted(set(secrets_hits[k]))
+    (ctx.path("secrets_grep", "findings.json")).write_text(json.dumps(secrets_hits, indent=2))
+    notes.append(f"secrets-light:{sum(len(v) for v in secrets_hits.values())} shape-matches")
+
+    if ctx.mode != "quick":
+        openapi_urls = _fetch_openapi_swagger(ctx)
+        kept2, _ = scope_filter(ctx, openapi_urls)
+        all_params.update(kept2)
+        notes.append(f"openapi:+{len(kept2)}")
+
+        if ctx.args.no_katana:
+            # katana is the only ACTIVE deep-crawler in enrichment; --no-katana
+            # gives a lighter/faster run with a smaller footprint (at the cost of
+            # the JS/crawl-only endpoints only it finds).
+            notes.append("katana:disabled (--no-katana)")
+        elif have("katana") and alive_file.exists():
+            # Give katana its OWN bounded budget instead of letting it share (and
+            # exhaust) the whole enrichment step-timeout. On a JS-heavy site it
+            # could otherwise eat every second before paramspider/waymore/subjs/
+            # getJS/linkfinder ever ran. Its partial output (katana -silent
+            # streams found URLs) is still kept if it hits that budget.
+            katana_budget = max(10, min(ctx.args.katana_timeout, ctx.tool_timeout(2)))
+            r = run_capture(["katana", "-list", str(alive_file), "-d", "2", "-jc", "-kf", "all", "-silent"],
+                             timeout=katana_budget)
+            kept3, _ = scope_filter(ctx, clean_urls(r.stdout.splitlines()))
+            all_params.update(kept3)
+            if r.timed_out:
+                notes.append(f"katana:+{len(kept3)} (hit its {katana_budget}s budget; partial kept)")
+            else:
+                notes.append(f"katana:+{len(kept3)}" if r.ok else "katana:fail")
+        else:
+            notes.append("katana:skipped")
+
+        paramspider_bin = resolve_bin("paramspider")
+        if paramspider_bin:
+            out = ctx.path("params_paramspider.txt")
+            r = run_capture([paramspider_bin, "-d", ctx.domain, "--exclude",
+                              "woff,css,png,jpg,jpeg,gif,svg", "-o", str(out)], timeout=ctx.tool_timeout())
+            kept4, _ = scope_filter(ctx, clean_urls(read_lines(out)))
+            all_params.update(kept4)
+            notes.append(f"paramspider:+{len(kept4)}" if r.ok else "paramspider:fail")
+        else:
+            notes.append("paramspider:missing")
+
+        if have("waymore") and alive_file.exists():
+            out = ctx.path("params_waymore.txt")
+            # bug.sh used `-o` which is ambiguous on current waymore and
+            # crashes the whole script; `-oU` (URLs-only output) is correct.
+            r = run_capture(["waymore", "-i", str(alive_file), "-mode", "U", "-oU", str(out)],
+                             timeout=ctx.tool_timeout(2))
+            kept5, _ = scope_filter(ctx, clean_urls(read_lines(out)))
+            all_params.update(kept5)
+            notes.append(f"waymore:+{len(kept5)}" if r.ok else f"waymore:fail({r.rc})")
+        else:
+            notes.append("waymore:skipped")
+
+        if have("subjs") and alive_file.exists():
+            r = run_capture(["subjs", "-i", str(alive_file)], timeout=ctx.tool_timeout())
+            kept6, _ = scope_filter(ctx, clean_urls(r.stdout.splitlines()))
+            all_params.update(kept6)
+            notes.append(f"subjs:+{len(kept6)}")
+        if have("getJS") and alive_file.exists():
+            r = run_capture(["getJS", "-input", str(alive_file), "-complete", "-resolve"], timeout=ctx.tool_timeout())
+            kept7, _ = scope_filter(ctx, clean_urls(r.stdout.splitlines()))
+            all_params.update(kept7)
+            notes.append(f"getJS:+{len(kept7)}")
+
+        linkfinder_bin = resolve_bin("linkfinder")
+        if linkfinder_bin:
+            js_urls = [u for u in all_params if re.search(r"\.js(\?|$)", u)]
+            live_js = [u for u in js_urls if http_fetch(u, method="HEAD", timeout=5).status not in (0,)]
+            found_links: list[str] = []
+            for js in live_js[: ctx.args.limit or len(live_js)]:
+                r = run_capture([linkfinder_bin, "-i", js, "-o", "cli"], timeout=20)
+                found_links += r.stdout.splitlines()
+            kept8, _ = scope_filter(ctx, clean_urls(found_links))
+            all_params.update(kept8)
+            notes.append(f"linkfinder:+{len(kept8)}/{len(live_js)} js")
+        else:
+            notes.append("linkfinder:missing")
+
+    kept_final, dropped_final = scope_filter(ctx, sorted(all_params))
+    write_lines(params_file, kept_final)
+    return StepResult("enrichment", "OK", time.time() - t0, count=len(kept_final),
+                       out_of_scope_dropped=len(dropped_final), detail=", ".join(notes))
+
+
+def step_fuzz_and_regex(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    params = read_lines(ctx.path("parameter_files", "all_parameters.txt"))
+    urls_only = [u for u in params if u.startswith("http://") or u.startswith("https://")]
+
+    # Produce one FUZZ-marked variant PER query parameter, not just the first.
+    # The old `re.sub(..., count=1)` only ever marked the first "=value", so
+    # SSRF/NoSQLi/traversal/open-redirect probes silently tested only the first
+    # parameter of every multi-param URL and ignored the rest. This yields a
+    # strict superset (each URL still contributes at least its old single
+    # variant), with each parameter isolated as its own injection point.
+    fuzz_set: set[str] = set()
+    for u in urls_only:
+        if "=" not in u:
+            continue
+        if "?" in u:
+            base, query = u.split("?", 1)
+            parts = query.split("&")
+            made = False
+            for i, part in enumerate(parts):
+                if "=" in part:
+                    key = part.split("=", 1)[0]
+                    variant = list(parts)
+                    variant[i] = f"{key}=FUZZ"
+                    fuzz_set.add(base + "?" + "&".join(variant))
+                    made = True
+            if not made:   # "=" only in path/fragment, no real query param
+                fuzz_set.add(re.sub(r"=[^&]*", "=FUZZ", u, count=1))
+        else:
+            fuzz_set.add(re.sub(r"=[^&]*", "=FUZZ", u, count=1))
+    fuzzable = sorted(fuzz_set)
+    kept, dropped = scope_filter(ctx, fuzzable)
+    write_lines(ctx.path("fuzz.txt"), kept)
+
+    gf_counts = {}
+    if have("gf"):
+        for pat in ("ssrf", "xss", "lfi", "sqli", "redirect", "rce", "s3-buckets"):
+            r = run_capture(["gf", pat], timeout=30, input_text="\n".join(urls_only))
+            lines = sorted(set(r.stdout.splitlines()))
+            write_lines(ctx.path("regex", f"gf_{pat.replace('-', '_')}.txt"), lines)
+            gf_counts[pat] = len(lines)
+
+    # deep secret regex over bodies of in-scope URLs only (fixes the
+    # YouTube-false-positive-secrets finding: those bodies were never
+    # in-scope to begin with).
+    per_host_cap = ctx.args.fetch_bodies_per_host
+    by_host: dict[str, list[str]] = {}
+    for u in kept:
+        by_host.setdefault(host_of(u), []).append(u)
+    to_fetch = []
+    for h, us in by_host.items():
+        to_fetch += us[:per_host_cap] if per_host_cap else us
+
+    deep_hits: dict[str, list[str]] = {}
+
+    def fetch_scan(u):
+        f = http_fetch(u, timeout=10, allow_redirects=False)
+        return scan_secrets(f.body.decode(errors="ignore")) if f.body else {}
+
+    with make_pool(ctx.args.concurrency) as ex:
+        for res in ex.map(fetch_scan, to_fetch):
+            for k, v in res.items():
+                deep_hits.setdefault(k, []).extend(v)
+    for k in deep_hits:
+        deep_hits[k] = sorted(set(deep_hits[k]))
+    ctx.path("regex", "secrets_hits.json").write_text(json.dumps(deep_hits, indent=2))
+
+    truncated = per_host_cap is not None and any(len(v) > per_host_cap for v in by_host.values())
+    return StepResult("fuzz-and-regex", "OK", time.time() - t0,
+                       processed=len(to_fetch), discovered=len(kept), truncated=truncated,
+                       out_of_scope_dropped=len(dropped),
+                       detail=f"gf:{gf_counts}, deep-secret-shape-matches:{sum(len(v) for v in deep_hits.values())}")
+
+
+def step_tierA(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    params = read_lines(ctx.path("parameter_files", "all_parameters.txt"))
+    notes = []
+
+    # --- CORS ---
+    hosts = sorted({host_of(u) for u in params if u.startswith("http")})
+    in_scope_hosts, dropped_hosts = scope_filter(ctx, hosts)
+    cors_urls = []
+    for h in in_scope_hosts:
+        cors_urls += [u for u in params if host_of(u) == h][:5]
+    cors_findings = []
+
+    def cors_check(u):
+        f = http_fetch(u, method="HEAD", headers={"Origin": ctx.args.cors_test_origin}, timeout=8)
+        aco = f.headers.get("Access-Control-Allow-Origin") or f.headers.get("access-control-allow-origin")
+        acac = f.headers.get("Access-Control-Allow-Credentials") or f.headers.get("access-control-allow-credentials")
+        if aco:
+            dangerous = str(acac).lower() == "true" and aco in ("*", ctx.args.cors_test_origin)
+            return (u, aco, acac, dangerous)
+        return None
+
+    with make_pool(ctx.args.concurrency) as ex:
+        for res in ex.map(cors_check, cors_urls):
+            if res:
+                cors_findings.append(res)
+    write_lines(ctx.path("cors_findings.txt"),
+                [f"{u} | ACO={a} | ACAC={c}{' | DANGEROUS' if d else ''}" for u, a, c, d in cors_findings])
+    notes.append(f"cors:{len(cors_findings)} findings ({sum(1 for *_, d in cors_findings if d)} dangerous)")
+
+    # --- GraphQL discovery ---
+    graphql_candidates = [u for u in params if re.search(r"/graphql|/graphiql|/playground", u, re.I)]
+    graphql_candidates, _ = scope_filter(ctx, graphql_candidates)
+    graphql_notes = []
+    for ep in graphql_candidates[:10]:
+        f = http_fetch(ep, method="POST", headers={"Content-Type": "application/json"},
+                        data=b'{"query":"query{__schema{types{name}}}"}', timeout=10)
+        introspection = b"__schema" in f.body
+        graphql_notes.append(f"{ep}: {'INTROSPECTION-ENABLED' if introspection else 'no introspection'}")
+    write_lines(ctx.path("graphql", "notes.txt"), graphql_notes)
+    notes.append(f"graphql:{len(graphql_candidates)} endpoints")
+
+    # --- JWT linting (tokens must already come from in-scope bodies) ---
+    secrets_json = ctx.path("regex", "secrets_hits.json")
+    jwt_tokens = []
+    if secrets_json.exists():
+        data = json.loads(secrets_json.read_text())
+        jwt_tokens = data.get("jwt_like", [])
+    write_lines(ctx.path("jwt_tokens.txt"), jwt_tokens)
+    jwt_notes = []
+    jwt_tool_bin = resolve_bin("jwt_tool")
+    if jwt_tokens and jwt_tool_bin:
+        for t in jwt_tokens[:20]:
+            r = run_capture([jwt_tool_bin, "-t", t, "-M", "at", "-X", "k", "-pk", "none"], timeout=15)
+            jwt_notes.append(r.stdout[:500])
+    write_lines(ctx.path("jwt_findings.txt"), jwt_notes)
+    notes.append(f"jwt:{len(jwt_tokens)} tokens")
+
+    # --- SSRF OAST ---
+    oast_notes = []
+    fuzz = read_lines(ctx.path("fuzz.txt"))
+    fuzz_in_scope, _ = scope_filter(ctx, fuzz)
+    if fuzz_in_scope and ctx.args.oast_root:
+        sample = fuzz_in_scope[: ctx.args.oast_max_per_host * 5]
+        for turl in sample:
+            token = randstr()
+            oast_url = f"http://{token}.{ctx.args.oast_root}"
+            real_url = turl.replace("FUZZ", oast_url)
+            f = http_fetch(real_url, timeout=8)
+            oast_notes.append(f"{real_url} -> {f.status}")
+        notes.append(f"ssrf-oast:{len(oast_notes)} attempts (check your OAST provider for callbacks)")
+    else:
+        notes.append("ssrf-oast:skipped (no OAST_ROOT or no fuzz targets)")
+    write_lines(ctx.path("oast", "ssrf_attempts.txt"), oast_notes)
+
+    # --- NoSQLi / traversal (scope-restricted) ---
+    nosqli_notes, trav_notes = [], []
+    if fuzz_in_scope:
+        payloads = ['%7B%22%24ne%22%3Anull%7D', '%7B%22%24gt%22%3A%22%22%7D']
+        targets = fuzz_in_scope if not ctx.args.limit else fuzz_in_scope[: ctx.args.limit]
+
+        def probe_nosqli(u):
+            res = []
+            for p in payloads:
+                real = u.replace("FUZZ", p)
+                f = http_fetch(real, timeout=8)
+                res.append(f"[NoSQL] {real} | {f.status} {len(f.body)}")
+            return res
+
+        with make_pool(ctx.args.concurrency) as ex:
+            for res in ex.map(probe_nosqli, targets):
+                nosqli_notes += res
+
+        trav_payload = "%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd"
+
+        def probe_trav(u):
+            real = u.replace("FUZZ", trav_payload)
+            f = http_fetch(real, timeout=8)
+            body = f.body.decode(errors="ignore")
+            if "root:x:" in body[:2000]:
+                return f"[TRAV-HIT] {real}"
+            return f"[TRAV] {real} | len={len(body)}"
+
+        with make_pool(ctx.args.concurrency) as ex:
+            trav_notes = list(ex.map(probe_trav, targets))
+        notes.append(f"nosqli:{len(nosqli_notes)} probes ({len(targets)}/{len(fuzz_in_scope)} targets)")
+        notes.append(f"traversal:{sum(1 for n in trav_notes if 'HIT' in n)} hits / {len(trav_notes)} probes")
+    write_lines(ctx.path("nosqli_signals.txt"), nosqli_notes)
+    write_lines(ctx.path("traversal_signals.txt"), trav_notes)
+
+    # --- cache-poisoning diffs ---
+    static_urls = [u for u in params if re.search(r"\.(js|css|png|jpg|jpeg|svg)(\?|$)", u, re.I)]
+    static_urls, _ = scope_filter(ctx, static_urls)
+    cache_anoms = []
+    by_host2: dict[str, list[str]] = {}
+    for u in static_urls:
+        by_host2.setdefault(host_of(u), []).append(u)
+    cache_targets = []
+    for h, us in by_host2.items():
+        cache_targets += us[: ctx.args.cache_sample_per_host]
+
+    def cache_diff(u):
+        base = http_fetch(u, method="HEAD", timeout=8)
+        var = http_fetch(u, method="HEAD", headers={"X-Forwarded-Host": "poison.example",
+                                                      "X-HTTP-Method-Override": "GET"}, timeout=8)
+        if (base.status, base.headers.get("Content-Length"), base.headers.get("X-Cache")) != \
+           (var.status, var.headers.get("Content-Length"), var.headers.get("X-Cache")):
+            return f"[ANOMALY] {u}"
+        return None
+
+    with make_pool(ctx.args.concurrency) as ex:
+        for res in ex.map(cache_diff, cache_targets):
+            if res:
+                cache_anoms.append(res)
+    write_lines(ctx.path("cache_anomalies.txt"), cache_anoms)
+    notes.append(f"cache-poison:{len(cache_anoms)} anomalies / {len(cache_targets)} tested")
+
+    return StepResult("tierA-active-checks", "OK", time.time() - t0,
+                       out_of_scope_dropped=len(dropped_hosts), detail="; ".join(notes))
+
+
+def step_deep_scanners(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    if ctx.mode == "quick":
+        return StepResult("deep-scanners", "SKIP", time.time() - t0, detail="quick mode")
+    notes = []
+    params_file = ctx.path("parameter_files", "all_parameters.txt")
+
+    if have("uro"):
+        r = pipe_capture(["cat", str(params_file)], ["uro"], timeout=60)
+        write_lines(ctx.path("parameter_files", "all_parameters_uro.txt"), r.stdout.splitlines())
+        notes.append("uro:ok" if r.ok else "uro:fail")
+
+    reflections = []
+    uro_file = ctx.path("parameter_files", "all_parameters_uro.txt")
+    if have("kxss") and uro_file.exists():
+        r = run_capture(["kxss"], timeout=60, input_text=uro_file.read_text())
+        reflections = r.stdout.splitlines()
+        write_lines(ctx.path("parameter_files", "reflections.txt"), reflections)
+        notes.append(f"kxss:{len(reflections)} reflections")
+
+    # dalfox - only on in-scope reflection candidates
+    if reflections and have("dalfox"):
+        cand = [ln.split(" ")[1] for ln in reflections if " " in ln]
+        cand, _ = scope_filter(ctx, cand)
+        if cand:
+            cand_file = ctx.path("xss_candidates.txt")
+            write_lines(cand_file, sorted(set(cand)))
+            # --mass/--only-poc/--ignore-min-length do not exist on current
+            # dalfox ("file" mode already scans every line of the list;
+            # --silence is the real flag for quiet output).
+            r = run_capture(["dalfox", "file", str(cand_file), "--silence"], timeout=ctx.tool_timeout(2))
+            write_lines(ctx.path("xss_dalfox.txt"), r.stdout.splitlines())
+            notes.append("dalfox:ok" if r.ok else "dalfox:fail")
+    else:
+        notes.append("dalfox:skipped")
+
+    # open redirect - scope-restricted
+    fuzz = read_lines(ctx.path("fuzz.txt"))
+    fuzz, _ = scope_filter(ctx, fuzz)
+    redirs = []
+    for u in fuzz:
+        real = u.replace("FUZZ", "https://example.com")
+        f = http_fetch(real, timeout=8)
+        loc = f.headers.get("Location") or f.headers.get("location")
+        if loc:
+            redirs.append(f"[REDIR] {real} -> {loc}")
+    write_lines(ctx.path("open_redirects.txt"), redirs)
+    notes.append(f"open-redirect:{len(redirs)} findings")
+
+    # corsy - scope-restricted target list
+    alive = read_lines(ctx.path("subdomains", "subdomains_alive.txt"))
+    alive, _ = scope_filter(ctx, alive)
+    corsy_bin = resolve_bin("corsy")
+    if corsy_bin and alive:
+        target_file = ctx.path("corsy_targets.txt")
+        write_lines(target_file, alive)
+        r = run_capture([corsy_bin, "-i", str(target_file), "-t", "50", "-o", str(ctx.path("corsy.txt"))],
+                         timeout=ctx.tool_timeout(2))
+        notes.append("corsy:ok" if r.ok else "corsy:fail")
+    else:
+        notes.append("corsy:skipped")
+
+    # sqlmap - scope-restricted, gated, low risk/level like bug.sh
+    if have("sqlmap"):
+        sqli_cand = [u for u in read_lines(params_file)
+                     if re.search(r"[?&](id|q|s|search|page|redirect|next)=", u)]
+        sqli_cand, _ = scope_filter(ctx, sqli_cand)
+        if sqli_cand:
+            cand_file = ctx.path("sqli_candidates.txt")
+            write_lines(cand_file, sqli_cand[: ctx.args.limit or len(sqli_cand)])
+            r = run_capture(["sqlmap", "-m", str(cand_file), "--batch", "--smart", "--level=1",
+                              "--risk=1", "--timeout=10", "--output-dir", str(ctx.path("sqlmap_out", "x").parent)],
+                             timeout=ctx.tool_timeout(3))
+            notes.append("sqlmap:ok" if r.ok else "sqlmap:fail")
+        else:
+            notes.append("sqlmap:no-candidates")
+    else:
+        notes.append("sqlmap:missing")
+
+    return StepResult("deep-scanners", "OK", time.time() - t0, detail="; ".join(notes))
+
+
+def step_secretfinder(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    if ctx.mode == "quick":
+        return StepResult("secretfinder", "SKIP", time.time() - t0, detail="quick mode")
+    secretfinder_bin = resolve_bin("secretfinder")
+    if not secretfinder_bin:
+        return StepResult("secretfinder", "SKIP", time.time() - t0,
+                           detail="secretfinder not installed (tools_fixed.py installs it as 'secretfinder')")
+
+    params = read_lines(ctx.path("parameter_files", "all_parameters.txt"))
+    js_urls = sorted({u for u in params if re.search(r"\.js(\?|$)", u) and not re.search(r"://www\.", u)})
+    js_urls, dropped = scope_filter(ctx, js_urls)
+
+    valid = []
+    for u in js_urls:
+        f = http_fetch(u, method="HEAD", timeout=8)
+        if f.status and f.status != 0:
+            valid.append(u)
+
+    hits = []
+    for u in valid[: ctx.args.limit or len(valid)]:
+        r = run_capture([secretfinder_bin, "-i", u, "-o", "cli"], timeout=30)
+        hits += r.stdout.splitlines()
+    write_lines(ctx.path("secret.txt"), hits)
+
+    return StepResult("secretfinder", "OK", time.time() - t0, processed=len(valid), discovered=len(js_urls),
+                       out_of_scope_dropped=len(dropped), detail=f"{len(hits)} output lines")
+
+
+def _load_nuclei_rate(ctx: Ctx) -> float:
+    """The last real observed seconds/host for *this* target, if any exists.
+
+    A single global default can't actually know how slow nuclei will be on a
+    given target in advance - a flat 45s/host guess was wrong by ~3x on real
+    Tesla hosts (genuine rate: ~130s/host). Once a chunk has actually run,
+    its real timing is a far better estimate than any constant, and it's
+    specific to this target's network conditions, template set, and the rest
+    of --only this invocation enables - so it's persisted per-workdir rather
+    than relearned from scratch every run.
+    """
+    p = ctx.path("nuclei_timing.json")
+    if p.exists():
+        try:
+            return float(json.loads(p.read_text()).get("seconds_per_host", ctx.args.nuclei_seconds_per_host))
+        except Exception:
+            pass
+    return ctx.args.nuclei_seconds_per_host
+
+
+def _save_nuclei_rate(ctx: Ctx, rate: float) -> None:
+    try:
+        ctx.path("nuclei_timing.json").write_text(json.dumps({"seconds_per_host": round(rate, 1)}))
+    except Exception:
+        pass
+
+
+def _hosts_signature(hosts: list[str]) -> str:
+    return hashlib.sha256("\n".join(hosts).encode()).hexdigest()[:16]
+
+
+def _load_chunk_state(path: Path, hosts_sig: str) -> set[int]:
+    """Chunk-done state is only valid for the exact host list it was computed
+    against - "chunk 2" is a meaningless index on its own, since it names a
+    position, not a set of hosts. Found live: a 12-host sample run's chunk
+    state ([0, 1, 2]) would otherwise get reused once --resume ran against
+    the real 359-host list, silently skipping three chunks' worth of hosts
+    that were never actually scanned, just because they happened to land at
+    the same indices. Any mismatch invalidates the saved state instead.
+    """
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+            if isinstance(data, dict) and data.get("hosts_sig") == hosts_sig:
+                return set(data.get("done", []))
+            if isinstance(data, dict) and data.get("hosts_sig") is not None:
+                warn("nuclei: host list changed since the last chunk-state save - "
+                     "discarding it and rescanning from chunk 0 (not skipping stale indices)")
+        except Exception:
+            pass
+    return set()
+
+
+def _save_chunk_state(path: Path, hosts_sig: str, done: set[int]) -> None:
+    try:
+        path.write_text(json.dumps({"hosts_sig": hosts_sig, "done": sorted(done)}))
+    except Exception:
+        pass
+
+
+def step_nuclei_takeover(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    if ctx.mode == "quick":
+        return StepResult("nuclei-takeover", "SKIP", time.time() - t0, detail="quick mode")
+    notes = []
+    alive_file = ctx.path("subdomains", "subdomains_alive.txt")
+    nuclei_complete = True
+
+    if have("nuclei") and alive_file.exists():
+        hosts = read_lines(alive_file)
+        # Scan in small chunks instead of one single call across every host:
+        # on a real 359-host target, the full list can genuinely need ~13
+        # hours (observed ~130s/host) - one giant call has no way to survive
+        # a step-timeout except losing everything not yet flushed. Chunking
+        # gives two things a single call can't: (1) each completed chunk's
+        # *real* elapsed time teaches the budget for the next one, instead of
+        # trusting one static guess for the whole run; (2) a chunk already
+        # written to nuclei_findings.txt and marked done is never re-scanned
+        # on --resume, so a run that can only fit, say, 40 of 359 hosts into
+        # today's time budget picks up at host 41 next time instead of
+        # starting over (or being all-or-nothing).
+        chunk_size = max(1, ctx.args.nuclei_chunk_size)
+        chunks = [hosts[i:i + chunk_size] for i in range(0, len(hosts), chunk_size)]
+        hosts_sig = _hosts_signature(hosts)
+        state_file = ctx.path("nuclei_chunks_state.json")
+        done_chunks = _load_chunk_state(state_file, hosts_sig)
+        findings_file = ctx.path("nuclei_findings.txt")
+        if not done_chunks:
+            write_lines(findings_file, [])  # fresh start only - a resume keeps prior chunks' output
+        per_host_rate = _load_nuclei_rate(ctx)
+        step_deadline = t0 + max(60, ctx.args.step_timeout - 30)
+        chunk_fail = False
+        stopped_early = False
+
+        for idx, chunk in enumerate(chunks):
+            if idx in done_chunks:
+                continue
+            remaining = step_deadline - time.time()
+            if remaining < 30:
+                stopped_early = True
+                break
+            chunk_budget = min(int(per_host_rate * len(chunk)) + 60, int(remaining - 10))
+            if chunk_budget < 20:
+                stopped_early = True
+                break
+            chunk_file = ctx.path(f".nuclei_chunk_{idx}.txt")
+            write_lines(chunk_file, chunk)
+            r = run_capture_tracked(
+                ["nuclei", "-l", str(chunk_file), "-tags", "exposure,misconfig,takeover",
+                 "-rate-limit", str(ctx.args.nuclei_rate), "-silent",
+                 # Explicit, tighter than nuclei's own defaults (10s/1 retry/30
+                 # errors) - bounds how long one slow/dead host can stall a
+                 # chunk before nuclei gives up on it and moves on.
+                 "-timeout", "5", "-retries", "1", "-mhe", "10"],
+                timeout=chunk_budget, progress_path=ctx.path("nuclei_progress.txt"), progress_interval=60)
+            append_lines(findings_file, r.stdout.splitlines())
+            try:
+                chunk_file.unlink()
+            except Exception:
+                pass
+            if r.timed_out:
+                chunk_fail = True
+                notes.append(f"nuclei:chunk {idx + 1}/{len(chunks)} timed out after {r.elapsed:.0f}s "
+                             f"for {len(chunk)} host(s) (partial output kept) - run --resume to retry it")
+                break
+            observed = (r.elapsed / len(chunk)) * 1.3 if chunk else per_host_rate
+            per_host_rate = max(per_host_rate, observed)
+            _save_nuclei_rate(ctx, per_host_rate)
+            done_chunks.add(idx)
+            _save_chunk_state(state_file, hosts_sig, done_chunks)
+
+        # A chunk that timed out still has its partial output kept (never
+        # silently discarded); if --resume later retries that same chunk
+        # successfully, nuclei re-reports matches already seen in the partial
+        # output, so dedupe (preserving order) rather than double-count them.
+        deduped = list(dict.fromkeys(read_lines(findings_file)))
+        write_lines(findings_file, deduped)
+        total_findings = len(deduped)
+        if len(done_chunks) >= len(chunks):
+            notes.append(f"nuclei:{total_findings} findings ({len(hosts)} hosts, "
+                         f"{len(chunks)} chunk(s) complete, ~{per_host_rate:.0f}s/host observed)")
+        else:
+            nuclei_complete = False
+            if stopped_early:
+                notes.append(f"nuclei:{total_findings} findings so far - {len(done_chunks)}/{len(chunks)} "
+                             f"chunk(s) done, stopped early (step-timeout budget) - run --resume to continue "
+                             f"the remaining {len(chunks) - len(done_chunks)} chunk(s)")
+            elif chunk_fail:
+                notes.append(f"nuclei:{total_findings} findings so far - {len(done_chunks)}/{len(chunks)} "
+                             f"chunk(s) done - run --resume to retry the rest")
+    else:
+        notes.append("nuclei:skipped")
+
+    if have("subjack"):
+        cleaned_file = ctx.path("subdomains", "cleaned_subdomains.txt")
+        r = run_capture(["subjack", "-w", str(cleaned_file), "-t", "100", "-timeout", "30", "-ssl"],
+                         timeout=ctx.tool_timeout(2))
+        write_lines(ctx.path("takeovers.txt"), r.stdout.splitlines())
+        notes.append(f"subjack:{len(r.stdout.splitlines())} candidates" if r.ok else "subjack:fail")
+    else:
+        notes.append("subjack:skipped")
+
+    status = "OK" if nuclei_complete else "PARTIAL"
+    return StepResult("nuclei-takeover", status, time.time() - t0, detail="; ".join(notes))
+
+
+def step_summary(ctx: Ctx) -> StepResult:
+    t0 = time.time()
+    takeovers = read_lines(ctx.path("takeovers.txt"))
+    cors = read_lines(ctx.path("cors_findings.txt"))
+    chains = []
+    for t in takeovers:
+        host = t.split()[0] if t.split() else t
+        if any("DANGEROUS" in c for c in cors):
+            chains.append(f"[CHAIN] {host} takeover + dangerous CORS on sibling -> consider pivot")
+        else:
+            chains.append(f"[NOTE] {host} takeover candidate (check related origins' CORS)")
+    write_lines(ctx.path("takeover_chains.txt"), chains)
+
+    summary = {
+        "domain": ctx.domain,
+        "mode": ctx.mode,
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "subdomains_total": len(read_lines(ctx.path("subdomains", "cleaned_subdomains.txt"))),
+        "subdomains_alive": len(read_lines(ctx.path("subdomains", "subdomains_alive.txt"))),
+        "parameters_in_scope": len(read_lines(ctx.path("parameter_files", "all_parameters.txt"))),
+        "fuzzable_in_scope": len(read_lines(ctx.path("fuzz.txt"))),
+        "cors_dangerous": sum(1 for c in cors if "DANGEROUS" in c),
+        "ssrf_attempts": len(read_lines(ctx.path("oast", "ssrf_attempts.txt"))),
+        "jwt_tokens": len(read_lines(ctx.path("jwt_tokens.txt"))),
+        "nosqli_probes": len(read_lines(ctx.path("nosqli_signals.txt"))),
+        "traversal_hits": sum(1 for t in read_lines(ctx.path("traversal_signals.txt")) if "TRAV-HIT" in t),
+        "cache_anomalies": len(read_lines(ctx.path("cache_anomalies.txt"))),
+        "nuclei_findings": len(read_lines(ctx.path("nuclei_findings.txt"))),
+        "takeovers": len(takeovers),
+        "out_of_scope_requests_blocked": ctx.out_of_scope_total,
+    }
+    ctx.path("summary.json").write_text(json.dumps(summary, indent=2))
+    return StepResult("summary", "OK", time.time() - t0, detail=f"out-of-scope blocked total: {ctx.out_of_scope_total}")
+
+
+STEPS: list[tuple[str, str, Callable[[Ctx], StepResult]]] = [
+    ("01_nmap", "Nmap baseline on apex", step_nmap),
+    ("02_subdomains", "Subdomain enumeration & cleaning", step_subdomains),
+    ("03_liveness", "Alive probing (httpx/httprobe)", step_liveness),
+    ("04_visual", "Profiling & visual recon", step_profile_visual),
+    ("05_ports", "Naabu + rustscan port scan", step_ports),
+    ("06_dirs", "Directory fuzzing", step_dirs),
+    ("07_params", "Parameter/URL collection", step_params),
+    ("08_enrich", "Enrichment (robots/js/openapi/katana/...)", step_enrichment),
+    ("09_regex", "Fuzz list & secret regex scans", step_fuzz_and_regex),
+    ("10_tierA", "Tier-A active checks (CORS/SSRF/NoSQLi/...)", step_tierA),
+    ("11_deep", "Deep scanners (dalfox/corsy/sqlmap/...)", step_deep_scanners),
+    ("12_secretfinder", "SecretFinder pass", step_secretfinder),
+    ("13_takeover", "Nuclei + subjack", step_nuclei_takeover),
+    ("14_summary", "Chain hints & summary", step_summary),
+]
+
+
+# ============================================================================
+# Checkpoint / resume
+# ============================================================================
+
+def is_done(ctx: Ctx, tag: str) -> bool:
+    return (ctx.ckpt_dir / f"{tag}.done").exists()
+
+
+def mark_done(ctx: Ctx, tag: str) -> None:
+    ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ctx.ckpt_dir / f"{tag}.done").touch()
+
+
+def reset_checkpoints(ctx: Ctx) -> None:
+    if ctx.ckpt_dir.exists():
+        shutil.rmtree(ctx.ckpt_dir)
+    ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+
+def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], resume: bool, step_timeout: int) -> None:
+    if resume and is_done(ctx, tag):
+        log(f"[RESUME] skipping {tag} ({title_}) - already completed")
+        return
+    title(title_)
+    t0 = time.time()
+    try:
+        result, timed_out = step_timeout_guard(fn, step_timeout, ctx)
+        if timed_out:
+            result = StepResult(title_, "TIMEOUT", time.time() - t0,
+                                 detail=f"step exceeded {step_timeout}s wall-clock budget; "
+                                        f"partial output (if any) was kept, moving on")
+    except Exception as e:  # noqa: BLE001 - a single step must never kill the run
+        result = StepResult(title_, "FAIL", time.time() - t0, detail=f"unhandled exception: {e}")
+    ctx.record(result)
+    ctx.results_by_tag[tag] = result
+    # Allowlist, not denylist: only OK/SKIP genuinely mean "nothing left to
+    # do here". FAIL and PARTIAL clearly shouldn't count as done - and a real
+    # run just proved TIMEOUT must not either: when the *outer* step-timeout
+    # guard fires (as opposed to a step's own internal PARTIAL return), it
+    # never gets a chance to report what it actually finished, so treating
+    # that as "done" silently threw away every chunk still queued behind the
+    # one nuclei was mid-way through - exactly what chunking/resumability
+    # was built to prevent. A denylist here missed TIMEOUT once already;
+    # listing the few statuses that truly mean "done" can't miss a new one.
+    if result.status in ("OK", "SKIP"):
+        mark_done(ctx, tag)
+
+
+# ============================================================================
+# Folder resolution - fixes bug.sh's double-cd / nested-folder bug
+# ============================================================================
+
+def resolve_workdir(domain: str, explicit: Optional[str]) -> Path:
+    folder_name = sanitize_name(domain)
+    if explicit:
+        target = Path(explicit).expanduser().resolve()
+    else:
+        cwd = Path.cwd()
+        # bug.sh's bug: it always did `mkdir -p "$folder_name"; cd "$folder_name"`
+        # even when already sitting inside that folder on a resumed run,
+        # producing <domain>/<domain>/... . Check first instead.
+        target = cwd if cwd.name == folder_name else cwd / folder_name
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+# ============================================================================
+# Report
+# ============================================================================
+
+def print_summary(ctx: Ctx) -> None:
+    print(f"\n{C.BOLD}{'=' * 70}{C.RESET}")
+    print(f"{C.BOLD} RESULTS - {ctx.domain} ({ctx.mode} mode){C.RESET}")
+    print(f"{C.BOLD}{'=' * 70}{C.RESET}")
+    for r in ctx.results:
+        color = {"OK": C.GREEN, "PARTIAL": C.YELLOW, "SKIP": C.DIM,
+                 "FAIL": C.RED, "TIMEOUT": C.RED}[r.status]
+        line = f"  {color}{r.status:<8}{C.RESET} {r.name:<28} {r.duration:6.1f}s"
+        if r.count is not None:
+            line += f"  count={r.count}"
+        if r.out_of_scope_dropped:
+            line += f"  {C.CYAN}scope-blocked={r.out_of_scope_dropped}{C.RESET}"
+        print(line)
+    print(f"{C.BOLD}{'-' * 70}{C.RESET}")
+    print(f"  Total out-of-scope requests blocked: {C.CYAN}{ctx.out_of_scope_total}{C.RESET}")
+    bad = sum(1 for r in ctx.results if r.status in BAD_STATES)
+    print(f"  Steps failed/timed-out: {C.RED if bad else C.GREEN}{bad}{C.RESET} / {len(ctx.results)}")
+    print(f"  Full JSON report: {ctx.path('report.json')}")
+
+
+def write_json_report(ctx: Ctx) -> None:
+    """Persist step results keyed by their stable step tag, merged with
+    whatever was already on disk, instead of overwriting report.json wholesale.
+
+    Found live: running `--only 13_takeover` after an earlier full run wiped
+    report.json down to just that one step, silently losing the record of
+    every earlier step (subdomain-enum, liveness, ...) that had already
+    completed. A resumed/partial run should only ever *add to* the picture,
+    never erase the parts it didn't touch this time.
+    """
+    report_path = ctx.path("report.json")
+    merged: dict[str, dict] = {}
+    if report_path.exists():
+        try:
+            merged.update(json.loads(report_path.read_text()).get("steps_by_tag", {}))
+        except Exception:
+            pass
+    merged.update({tag: vars(r) for tag, r in ctx.results_by_tag.items()})
+    ordered_steps = [merged[tag] for tag, _, _ in STEPS if tag in merged]
+
+    data = {
+        "domain": ctx.domain,
+        "mode": ctx.mode,
+        "workdir": str(ctx.workdir),
+        # out_of_scope_skipped.txt is append-only across every invocation,
+        # so its line count - unlike ctx.out_of_scope_total, which only
+        # counts drops seen in *this* invocation - is always the true
+        # all-time total regardless of how many partial/resumed runs it took.
+        "out_of_scope_blocked": len(read_lines(ctx.oos_file)),
+        "steps_by_tag": merged,
+        "steps": ordered_steps,
+    }
+    report_path.write_text(json.dumps(data, indent=2))
+
+
+# ============================================================================
+# CLI
+# ============================================================================
+
+def _positive_int(v: str) -> int:
+    """argparse type for flags where 0/negative is a footgun. In particular
+    --limit used the idiom `args.limit or len(seq)`, so --limit 0 silently meant
+    "no cap" (0 is falsy) instead of "process zero" - reject it up front with a
+    clear message rather than carry that ambiguity into every capped step."""
+    iv = int(v)
+    if iv < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer (>= 1); omit the flag for no cap")
+    return iv
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bugscan.py",
+        description="Scope-safe, crash-resistant recon orchestrator (Python rewrite of bug.sh).")
+    p.add_argument("target", help="domain, or a file containing one domain per line")
+    p.add_argument("--mode", choices=["quick", "deep"], default="deep")
+    p.add_argument("--workdir", default=None, help="explicit output directory (default: ./<sanitized-domain>)")
+    p.add_argument("--resume", action="store_true", help="skip steps already marked done in .recon_state")
+    p.add_argument("--fresh", action="store_true", help="wipe checkpoints and start over")
+    p.add_argument("--yes", "-y", action="store_true", help="non-interactive (assume yes)")
+    p.add_argument("--json", action="store_true", help="only print the final JSON report, no colored UI")
+    p.add_argument("--no-color", action="store_true")
+    p.add_argument("--timeout", type=int, default=120, help="base per-tool-call timeout in seconds (default 120)")
+    p.add_argument("--step-timeout", type=int, default=900,
+                   help="hard wall-clock budget per pipeline step, in seconds (default 900 = 15 min)")
+    p.add_argument("--concurrency", type=int, default=10, help="parallel workers for per-host/per-url checks")
+    p.add_argument("--limit", type=_positive_int, default=None,
+                   help="optional cap (>= 1) on how many in-scope URLs a step processes; omit for no cap (process all)")
+    p.add_argument("--httpx-threads", type=int, default=200)
+    p.add_argument("--naabu-concurrency", type=int, default=50)
+    p.add_argument("--nuclei-rate", type=int, default=50)
+    p.add_argument("--nuclei-seconds-per-host", type=float, default=45.0,
+                   help="starting per-host time estimate for the nuclei step's chunk budgeting, used only "
+                        "until a real chunk has run on this target - after that, nuclei_timing.json records "
+                        "the actually-observed rate and that's used instead (a flat guess was wrong by ~3x "
+                        "on a real Tesla run: estimated 30-45s/host, actual ~130s/host)")
+    p.add_argument("--nuclei-chunk-size", type=int, default=10,
+                   help="hosts per nuclei chunk (default 10) - each chunk's real elapsed time is used to "
+                        "set the next chunk's budget, and a completed chunk is checkpointed so a run that "
+                        "can't fit the whole host list in one --step-timeout picks up where it left off on "
+                        "--resume instead of being all-or-nothing")
+    p.add_argument("--max-partial-retries", type=int, default=20,
+                   help="how many times a step is automatically re-entered after a PARTIAL result before "
+                        "giving up and moving on (default 20) - lets a large chunked scan push through "
+                        "several slow chunks unattended instead of needing a manual --resume each time, "
+                        "while still bounding a step that genuinely never finishes (e.g. a permanently "
+                        "unreachable host)")
+    p.add_argument("--fetch-bodies-per-host", type=int, default=10)
+    p.add_argument("--oast-max-per-host", type=int, default=12)
+    p.add_argument("--cache-sample-per-host", type=int, default=4)
+    p.add_argument("--oast-root", default="", help="your OAST provider's root domain, e.g. abc.oast.pro")
+    p.add_argument("--cors-test-origin", default="https://attacker.example")
+    p.add_argument("--no-katana", action="store_true",
+                   help="skip the katana active crawler in the enrichment step (lighter/faster run, smaller "
+                        "footprint; loses the JS/crawl-only endpoints only katana finds). Katana runs by "
+                        "default in deep mode.")
+    p.add_argument("--katana-timeout", type=_positive_int, default=180,
+                   help="katana's OWN crawl budget in seconds (default 180), kept separate from the overall "
+                        "enrichment step-timeout so a slow crawl can't starve paramspider/waymore/subjs/getJS/"
+                        "linkfinder; capped below the step budget. Partial output is kept if katana hits it.")
+    p.add_argument("--only", default=None, help="comma-separated step tags to run, e.g. 01_nmap,02_subdomains")
+    p.add_argument("--deny", default="",
+                   help="comma-separated hosts/suffixes to hard-exclude even though they match the apex domain "
+                        "(e.g. a bug-bounty program's explicitly out-of-scope assets)")
+    return p
+
+
+def validate_domain(d: str) -> bool:
+    return bool(re.match(r"^([A-Za-z0-9-]+\.)+[A-Za-z]{2,63}$", d))
+
+
+def run_for_domain(domain: str, args: argparse.Namespace) -> int:
+    workdir = resolve_workdir(domain, args.workdir)
+    ctx = Ctx(args, domain, workdir)
+    ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    resume = args.resume
+    if args.fresh:
+        reset_checkpoints(ctx)
+        resume = False
+    elif not args.resume and any(ctx.ckpt_dir.glob("*.done")) and not args.yes:
+        ans = input(f"Found previous checkpoints in {ctx.ckpt_dir}. Resume? (Y/n): ").strip().lower()
+        resume = ans != "n"
+        if not resume:
+            reset_checkpoints(ctx)
+
+    only = set(args.only.split(",")) if args.only else None
+
+    if not args.json:
+        print(f"{C.BOLD}bugscan.py{C.RESET} - domain={domain} mode={args.mode} workdir={workdir}")
+
+    for tag, title_, fn in STEPS:
+        if only and tag not in only:
+            continue
+        run_stage(ctx, tag, title_, fn, resume, args.step_timeout)
+        # PARTIAL means real progress was kept but the step's own safety
+        # budget ran out before everything was done (e.g. nuclei-takeover's
+        # chunked scan hitting one unusually slow chunk and stopping rather
+        # than risk an unbounded wait on a host that might never respond).
+        # Found live on a real 359-host/36-chunk Tesla run: launching once
+        # with a huge --step-timeout did NOT mean it ran unattended for 14
+        # hours - the process exited after the first slow chunk, and nothing
+        # short of a human noticing and manually re-running --resume kept it
+        # going. Re-entering the same step automatically removes exactly that
+        # babysitting requirement for a large real-world target, while the
+        # retry cap still stops a step that is never actually making progress
+        # (e.g. the same host permanently unreachable) from looping forever.
+        retries = 0
+        while (ctx.results_by_tag.get(tag) is not None
+               and ctx.results_by_tag[tag].status == "PARTIAL"
+               and retries < args.max_partial_retries):
+            retries += 1
+            log(f"[AUTO-RETRY {retries}/{args.max_partial_retries}] {title_} returned PARTIAL - "
+                f"re-entering to continue")
+            run_stage(ctx, tag, title_, fn, resume=True, step_timeout=args.step_timeout)
+
+    # step_summary is cheap (no external tools - just counts existing output
+    # files) and must reflect *this* invocation's final state. Found live: a
+    # `--only 13_takeover` run left summary.json dated from hours earlier,
+    # with totals that no longer matched what had actually just run, because
+    # 14_summary itself was never in that --only set so never re-ran.
+    if only is not None and "14_summary" not in only:
+        run_stage(ctx, "14_summary", "Chain hints & summary", step_summary, resume=False,
+                  step_timeout=args.step_timeout)
+
+    write_json_report(ctx)
+    if args.json:
+        print(json.dumps({"domain": domain, "steps": [vars(r) for r in ctx.results],
+                           "out_of_scope_blocked": ctx.out_of_scope_total}, indent=2))
+    else:
+        print_summary(ctx)
+
+    return 1 if any(r.status in BAD_STATES for r in ctx.results) else 0
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    global NO_COLOR
+    if args.no_color:
+        NO_COLOR = True
+
+    target = args.target
+    if Path(target).is_file():
+        rc = 0
+        for line in read_lines(Path(target)):
+            d = line.split("://", 1)[-1].split("/", 1)[0]
+            if validate_domain(d):
+                rc |= run_for_domain(d, args)
+            else:
+                warn(f"skipping invalid domain entry: {d}")
+        return rc
+
+    d = target.split("://", 1)[-1].split("/", 1)[0]
+    if not validate_domain(d):
+        err(f"invalid domain: {d}")
+        return 1
+    return run_for_domain(d, args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        err("interrupted by user")
+        sys.exit(130)

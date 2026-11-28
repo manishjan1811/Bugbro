@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bugbro — local scanner</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#161b22; --panel2:#1b2230; --line:#2b3442;
+    --text:#e6edf3; --dim:#9aa7b4; --accent:#3fb950; --accent2:#2f81f7;
+    --warn:#f0a202; --danger:#f85149; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.5}
+  .wrap{max-width:900px;margin:0 auto;padding:24px 16px 64px}
+  header{display:flex;align-items:center;gap:12px;margin-bottom:6px}
+  header .logo{font-size:28px}
+  h1{font-size:22px;margin:0}
+  .sub{color:var(--dim);font-size:14px;margin:0 0 18px}
+  .warn{background:#2a2111;border:1px solid #5a4410;color:#f3d79a;
+        padding:10px 14px;border-radius:10px;font-size:13px;margin-bottom:18px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:18px}
+  label{display:block;font-size:13px;color:var(--dim);margin:0 0 6px}
+  .row{display:flex;gap:14px;flex-wrap:wrap}
+  .row > div{flex:1;min-width:200px}
+  input[type=text],select{width:100%;background:var(--panel2);border:1px solid var(--line);
+       color:var(--text);padding:10px 12px;border-radius:9px;font-size:15px}
+  .check{display:flex;align-items:center;gap:8px;margin-top:26px;color:var(--text);font-size:14px}
+  .btns{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
+  button{border:0;border-radius:9px;padding:11px 18px;font-size:15px;font-weight:600;cursor:pointer}
+  .run{background:var(--accent);color:#06240f}
+  .run:disabled{opacity:.5;cursor:not-allowed}
+  .stop{background:var(--panel2);color:var(--text);border:1px solid var(--line)}
+  .status{font-size:13px;color:var(--dim);margin-top:12px;min-height:18px}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--dim);margin-right:7px;vertical-align:middle}
+  .dot.run{background:var(--warn);animation:pulse 1s infinite}
+  .dot.ok{background:var(--accent)} .dot.err{background:var(--danger)}
+  @keyframes pulse{50%{opacity:.35}}
+  pre.log{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:14px;
+       font-family:var(--mono);font-size:12.5px;color:#cfe3d6;max-height:420px;overflow:auto;white-space:pre-wrap;margin:0}
+  .results{display:none;margin-top:14px}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+  th{color:var(--dim);font-weight:600}
+  .badge{padding:2px 9px;border-radius:20px;font-size:12px;font-weight:700}
+  .b-OK{background:#132b19;color:var(--accent)} .b-SKIP{background:#1c232e;color:var(--dim)}
+  .b-PARTIAL{background:#2a2111;color:var(--warn)} .b-FAIL,.b-TIMEOUT{background:#2b1414;color:var(--danger)}
+  .muted{color:var(--dim);font-size:12.5px;margin-top:10px;word-break:break-all}
+  a{color:var(--accent2)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header><span class="logo">🐞</span><h1>Bugbro</h1></header>
+  <p class="sub">A friendly local control panel for your recon scanner. Runs on your own machine only.</p>
+
+  <div class="warn">⚠️ <b>Only scan targets you own or are explicitly allowed to test.</b>
+     Scanning other people's websites without written permission is illegal in most countries.</div>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <label for="domain">Target domain</label>
+        <input id="domain" type="text" placeholder="example.com" autocomplete="off" spellcheck="false">
+      </div>
+      <div style="max-width:200px">
+        <label for="mode">Scan depth</label>
+        <select id="mode">
+          <option value="quick">Quick — fast, light</option>
+          <option value="deep">Deep — thorough, slower</option>
+        </select>
+      </div>
+      <div style="max-width:220px">
+        <label>&nbsp;</label>
+        <label class="check"><input id="nokatana" type="checkbox" checked> Skip katana (faster)</label>
+      </div>
+    </div>
+    <div class="btns">
+      <button id="run" class="run">▶ Run scan</button>
+      <button id="stop" class="stop" disabled>■ Stop</button>
+    </div>
+    <div class="status" id="status"></div>
+  </div>
+
+  <div class="card">
+    <label>Live output</label>
+    <pre class="log" id="log">The scan log will appear here…</pre>
+    <div class="results" id="results">
+      <label style="margin-top:16px">Summary</label>
+      <table><thead><tr><th>Step</th><th>Status</th><th>Details</th></tr></thead>
+        <tbody id="resbody"></tbody></table>
+      <div class="muted" id="outdir"></div>
+    </div>
+  </div>
+
+  <p class="sub" style="text-align:center">Bugbro · for authorised security testing & learning only</p>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let runId = null, timer = null;
+
+function setStatus(cls, text){ $("status").innerHTML = `<span class="dot ${cls}"></span>${text}`; }
+
+async function startScan(){
+  const domain = $("domain").value.trim().toLowerCase();
+  if(!domain){ setStatus("err","Please type a domain first."); return; }
+  $("run").disabled = true; $("results").style.display = "none"; $("resbody").innerHTML = "";
+  $("log").textContent = "Starting…";
+  setStatus("run","Starting scan…");
+  try{
+    const r = await fetch("/run", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({domain, mode:$("mode").value, no_katana:$("nokatana").checked})});
+    const j = await r.json();
+    if(j.error){ setStatus("err", j.error); $("run").disabled=false; return; }
+    runId = j.id; $("stop").disabled = false;
+    poll(); timer = setInterval(poll, 2000);
+  }catch(e){ setStatus("err","Could not reach the local server."); $("run").disabled=false; }
+}
+
+async function poll(){
+  if(!runId) return;
+  try{
+    const r = await fetch("/status?id=" + runId);
+    const j = await r.json();
+    if(j.log !== undefined){
+      const el = $("log"); const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
+      el.textContent = j.log || "(no output yet)";
+      if(atBottom) el.scrollTop = el.scrollHeight;
+    }
+    if(j.running){ setStatus("run","Scanning " + j.domain + " … (this can take a while)"); }
+    else {
+      clearInterval(timer); timer=null; $("run").disabled=false; $("stop").disabled=true;
+      const ok = j.returncode === 0;
+      setStatus(ok?"ok":"err", ok ? "Finished ✓" : "Finished (some steps failed or were stopped)");
+      showReport(j);
+    }
+  }catch(e){ /* keep polling */ }
+}
+
+function showReport(j){
+  if(!j.report || !j.report.steps){ return; }
+  const body = $("resbody"); body.innerHTML = "";
+  for(const s of j.report.steps){
+    const tr = document.createElement("tr");
+    const detail = (s.detail||"").slice(0,120);
+    tr.innerHTML = `<td>${s.name||""}</td>`+
+      `<td><span class="badge b-${s.status}">${s.status}</span></td>`+
+      `<td style="color:var(--dim)">${detail}</td>`;
+    body.appendChild(tr);
+  }
+  $("outdir").textContent = "Output saved in: " + (j.workdir||"");
+  $("results").style.display = "block";
+}
+
+async function stopScan(){
+  if(!runId) return;
+  setStatus("err","Stopping…");
+  try{ await fetch("/stop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:runId})}); }catch(e){}
+}
+
+$("run").onclick = startScan;
+$("stop").onclick = stopScan;
+$("domain").addEventListener("keydown", e => { if(e.key==="Enter") startScan(); });
+</script>
+</body>
+</html>
