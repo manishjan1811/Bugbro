@@ -26,6 +26,18 @@ for how you use it.
 
 ---
 
+## 📸 Screenshots
+
+**Web UI — run scans from your browser (runs on `localhost` only):**
+
+![Bugbro web UI](screenshots/web-ui.png)
+
+**Live output and a clean summary after a scan:**
+
+![Bugbro scan results](screenshots/scan-results.png)
+
+---
+
 ## What Bugbro does (in plain words)
 
 | Step | What happens |
