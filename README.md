@@ -51,7 +51,7 @@ Two important safety features are built in:
 ## 1) Install Bugbro
 
 ```bash
-git clone https://github.com/manishjan1811/Reconbro.sh.git bugbro
+git clone https://github.com/manishjan1811/Bugbro.git bugbro
 cd bugbro
 ```
 
@@ -62,10 +62,10 @@ Bugbro itself only needs **Python 3.9 or newer** (nothing to `pip install`).
 Bugbro drives many well-known recon tools. The easiest way to install all of them is our companion
 project **Vaptools**:
 
-👉 https://github.com/manishjan1811/webtools.sh
+👉 https://github.com/manishjan1811/Vaptools
 
 ```bash
-git clone https://github.com/manishjan1811/webtools.sh.git vaptools
+git clone https://github.com/manishjan1811/Vaptools.git vaptools
 cd vaptools
 python3 vaptools.py            # installs the full toolset (Linux/macOS)
 ```
@@ -161,7 +161,7 @@ out_of_scope_skipped.txt        # everything the scope guard blocked
 
 ## Troubleshooting
 
-- **"tool missing" warnings** — install the toolset with [Vaptools](https://github.com/manishjan1811/webtools.sh), then re-run.
+- **"tool missing" warnings** — install the toolset with [Vaptools](https://github.com/manishjan1811/Vaptools), then re-run.
 - **A step says TIMEOUT** — that step hit its time budget; its partial results are kept. Use `--resume` to continue, or raise `--step-timeout`.
 - **Enrichment is slow** — add `--no-katana`, or give the crawler its own budget with `--katana-timeout 120`.
 - **Nothing found** — make sure the domain is spelled correctly and is reachable.
