@@ -189,3 +189,9 @@ reporting them.
 ---
 
 *Made for the bug-bounty and security-learning community. Use it responsibly. ❤️*
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE) © Manish Jangra · [manishjangra.life](https://manishjangra.life)
