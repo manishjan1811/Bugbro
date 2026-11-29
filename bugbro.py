@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import functools
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -55,6 +57,9 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+
+from scope_guard import ScopeError, ScopeGuard
+from scope_guard import parse_url as _strict_parse_url
 
 # ============================================================================
 # UI / colors
@@ -171,14 +176,38 @@ class Ctx:
         # already wrote so the count stays a true UNIQUE all-time total.
         self._oos_lock = threading.Lock()
         self._oos_seen: set[str] = set(read_lines(self.oos_file)) if self.oos_file.exists() else set()
+        # --scope-file: an explicit program scope (wildcards, exclusions, IP
+        # ranges) that replaces the classic "apex + every subdomain" rule, and
+        # also blocks names that resolve to private/internal addresses.
+        self.guard: Optional[ScopeGuard] = (
+            _load_scope(args.scope_file) if getattr(args, "scope_file", None) else None)
+        # Strict mode = the user narrowed scope below "the whole apex", so
+        # crawlers must not wander across sibling subdomains on their own.
+        self.strict = bool(self.guard or self.deny)
+        # Every urllib connection from here on is checked and pinned by this guard
+        # (set here, not later, so no code path can build a Ctx and skip it).
+        set_pin_guard(self.guard)
 
     def in_scope(self, host: str) -> bool:
-        """Apex-or-subdomain match, minus any explicitly denied host/suffix
-        (e.g. program-excluded assets like employeefeedback.tesla.com)."""
+        """Is this NAME in scope? Apex-or-subdomain match minus --deny, or the
+        scope file's rules. No DNS: use this to filter data (subdomain lists,
+        crawled URLs). Before sending traffic, use traffic_ok()."""
         h = (host or "").strip().lower().rstrip(".")
-        if not in_scope(h, self.domain):
+        if any(h == d or h.endswith("." + d) for d in self.deny):
             return False
-        return not any(h == d or h.endswith("." + d) for d in self.deny)
+        if self.guard is not None:
+            return self.guard.check_host(h, resolve=False).allowed
+        return in_scope(h, self.domain)
+
+    def traffic_ok(self, host: str) -> bool:
+        """May we send packets to this host right now? With --scope-file this
+        also resolves it and refuses private/internal or out-of-scope addresses
+        (and names that don't resolve). Without a scope file it is in_scope()."""
+        if not self.in_scope(host):
+            return False
+        if self.guard is not None:
+            return self.guard.check_host(host, resolve=True).allowed
+        return True
 
     def tool_timeout(self, multiplier: float = 1.0) -> int:
         """A per-tool-call timeout, scaled off --timeout like before, but
@@ -245,6 +274,20 @@ class Ctx:
                     f.write(d + "\n")
 
 
+_STDIN_SCOPE: Optional[str] = None
+
+
+def _load_scope(path: str) -> ScopeGuard:
+    """'-' reads the scope from stdin once (bugbro_agent.py passes it that way so
+    there is no file on disk that could be edited while a job starts)."""
+    global _STDIN_SCOPE
+    if path == "-":
+        if _STDIN_SCOPE is None:
+            _STDIN_SCOPE = sys.stdin.read()
+        return ScopeGuard.from_text(_STDIN_SCOPE, "<stdin>")
+    return ScopeGuard.from_file(path)
+
+
 def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
@@ -254,13 +297,20 @@ def sanitize_name(name: str) -> str:
 
 
 def host_of(url: str) -> str:
+    """The host a URL really connects to, or "" when the URL is ambiguous.
+
+    The old hand-rolled split took the text after '@' as the host, so
+    'http://127.0.0.1:8000?@app.example.com/x.js' looked in scope while every
+    HTTP client connects to 127.0.0.1. A hostile target can plant such URLs in
+    robots.txt, sitemaps or JS. Now the same strict parser as the scope guard
+    is used, and URLs with credentials, backslashes or spaces count as
+    out of scope."""
     if "://" not in url:
         return url.split("/")[0].split(":")[0]
-    h = url.split("://", 1)[1]
-    h = h.split("/", 1)[0]
-    h = h.split("@")[-1]
-    h = h.split(":")[0]
-    return h
+    try:
+        return _strict_parse_url(url)[1]
+    except ValueError:
+        return ""
 
 
 def randstr(n: int = 12) -> str:
@@ -313,12 +363,22 @@ def in_scope(host: str, apex: str) -> bool:
     return host == apex or host.endswith("." + apex)
 
 
-def scope_filter(ctx: Ctx, lines: list[str]) -> tuple[list[str], list[str]]:
-    """Split lines (URLs or bare hosts) into (in_scope, out_of_scope)."""
+def scope_filter(ctx: Ctx, lines: list[str], traffic: bool = False) -> tuple[list[str], list[str]]:
+    """Split lines (URLs or bare hosts) into (in_scope, out_of_scope).
+
+    traffic=False checks names only (fast; for lists of data). traffic=True is
+    for lists about to be handed to a tool that will contact them: with a
+    scope file it also resolves each host and drops private/internal or
+    unresolvable ones."""
     keep, drop = [], []
+    check = ctx.in_scope
+    if traffic and ctx.guard is not None:
+        names = [host_of(ln) if "://" in ln else ln for ln in lines]
+        ctx.guard.prefetch(n for n in names if ctx.in_scope(n))  # resolve each distinct host once, in parallel
+        check = ctx.traffic_ok
     for ln in lines:
         h = host_of(ln) if "://" in ln else ln
-        (keep if ctx.in_scope(h) else drop).append(ln)
+        (keep if check(h) else drop).append(ln)
     ctx.record_oos(drop)
     return keep, drop
 
@@ -710,6 +770,64 @@ class _ScopeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+# With --scope-file, every urllib connection bugbro.py makes goes through the
+# guard at connect time: the URL's host is checked (with DNS), and the socket
+# is opened to that exact checked IP. This also covers redirect hops and any
+# caller that forgot to pass scope_check. Through an HTTP(S) proxy the name is
+# still checked, but the proxy does its own DNS, so the IP cannot be pinned.
+_PIN_GUARD: Optional[ScopeGuard] = None
+
+
+def set_pin_guard(guard: Optional[ScopeGuard]) -> None:
+    global _PIN_GUARD
+    _PIN_GUARD = guard
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, *, pinned_ip: str, **kw):
+        super().__init__(host, **kw)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, *, pinned_ip: str, **kw):
+        super().__init__(host, **kw)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _guarded_conn_class(req, pinned_cls, plain_cls):
+    target = host_of(req.full_url)
+    if not target:
+        raise urllib.error.URLError(f"refused by scope guard: ambiguous URL {req.full_url!r}")
+    d = _PIN_GUARD.check_host(target, resolve=True)
+    if not d.allowed:
+        raise urllib.error.URLError(f"refused by scope guard: {target}: {d.reason}")
+    if host_of("http://" + req.host) != target:  # going through a proxy
+        return plain_cls
+    ip = next((a for a in d.ips if ":" not in a), d.ips[0] if d.ips else None)
+    if ip is None:
+        raise urllib.error.URLError(f"refused by scope guard: {target}: no verified address")
+    return functools.partial(pinned_cls, pinned_ip=ip)
+
+
+class _GuardedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_guarded_conn_class(req, _PinnedHTTPConnection, http.client.HTTPConnection), req)
+
+
+class _GuardedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_guarded_conn_class(req, _PinnedHTTPSConnection, http.client.HTTPSConnection), req,
+                            context=self._context)
+
+
 _SSL_CTX = ssl.create_default_context()
 _SSL_CTX.check_hostname = False
 _SSL_CTX.verify_mode = ssl.CERT_NONE
@@ -723,10 +841,16 @@ class Fetch:
     error: Optional[str] = None
 
 
+# Third-party data sources that passive steps may query even with --scope-file.
+# They are not the target, so they bypass the scope guard - and nothing else may.
+PASSIVE_SOURCES = {"crt.sh"}
+
+
 def http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
                 data: Optional[bytes] = None, timeout: int = 10,
                 allow_redirects: bool = False, max_body: int = 2_000_000,
-                scope_check: Optional[Callable[[str], bool]] = None) -> Fetch:
+                scope_check: Optional[Callable[[str], bool]] = None,
+                passive_source: bool = False) -> Fetch:
     # Honour the current step's wall-clock budget: once step_timeout_guard() has
     # cancelled this step, every remaining fetch returns at once instead of
     # continuing to hit the target from an abandoned background thread.
@@ -745,7 +869,14 @@ def http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
     hdrs = {"User-Agent": "bugscan/1.0 (authorized-recon)"}
     hdrs.update(headers or {})
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    handlers = [urllib.request.HTTPSHandler(context=_SSL_CTX)]
+    if passive_source:
+        if host_of(url) not in PASSIVE_SOURCES or method != "GET" or allow_redirects:
+            return Fetch(0, {}, b"", error=f"not an allowed passive data source request: {url!r}")
+        handlers = [urllib.request.HTTPSHandler(context=_SSL_CTX)]
+    elif _PIN_GUARD is not None:
+        handlers = [_GuardedHTTPHandler(), _GuardedHTTPSHandler(context=_SSL_CTX)]
+    else:
+        handlers = [urllib.request.HTTPSHandler(context=_SSL_CTX)]
     if not allow_redirects:
         handlers.append(_NoRedirect())
     elif scope_check is not None:
@@ -841,11 +972,19 @@ def step_nmap(ctx: Ctx) -> StepResult:
     t0 = time.time()
     out_dir = ctx.path("port_scanning", "placeholder").parent
     ips: list[str] = []
-    try:
-        infos = socket.getaddrinfo(ctx.domain, None)
-        ips = sorted({i[4][0] for i in infos})
-    except socket.gaierror as e:
-        return StepResult("nmap", "FAIL", time.time() - t0, detail=f"DNS resolution failed: {e}")
+    if not ctx.in_scope(ctx.domain):
+        return StepResult("nmap", "SKIP", time.time() - t0, detail=f"{ctx.domain} itself is not in scope")
+    if ctx.guard is not None:  # scan exactly the addresses the guard approved (no second lookup)
+        d = ctx.guard.check_host(ctx.domain, resolve=True)
+        if not d.allowed:
+            return StepResult("nmap", "SKIP", time.time() - t0, detail=f"{ctx.domain}: {d.reason}")
+        ips = sorted(d.ips)
+    else:
+        try:
+            infos = socket.getaddrinfo(ctx.domain, None)
+            ips = sorted({i[4][0] for i in infos})
+        except socket.gaierror as e:
+            return StepResult("nmap", "FAIL", time.time() - t0, detail=f"DNS resolution failed: {e}")
 
     if not have("nmap"):
         return StepResult("nmap", "SKIP", time.time() - t0, detail="nmap not installed")
@@ -918,8 +1057,12 @@ def step_subdomains(ctx: Ctx) -> StepResult:
     # (silently losing EVERY crt.sh subdomain - the opposite of what this primary
     # passive source is here for, and exactly on the large targets it matters most
     # for). Read up to a generous bound instead, and give it a little longer.
-    fetch = http_fetch(f"https://crt.sh/?q=%25.{ctx.domain}&output=json", timeout=30,
-                       allow_redirects=True, max_body=64_000_000)
+    # crt.sh is often slow or briefly down (502/timeouts): try twice, the second time with more patience.
+    for crt_timeout in (30, 60):
+        fetch = http_fetch(f"https://crt.sh/?q=%25.{ctx.domain}&output=json", timeout=crt_timeout,
+                           max_body=64_000_000, passive_source=True)
+        if fetch.status == 200 and fetch.body:
+            break
     if fetch.status == 200 and fetch.body:
         try:
             for row in json.loads(fetch.body):
@@ -932,7 +1075,7 @@ def step_subdomains(ctx: Ctx) -> StepResult:
         except Exception:
             notes.append("crt.sh:parse-error")
     else:
-        notes.append("crt.sh:fail")
+        notes.append(f"crt.sh:fail ({fetch.status or (fetch.error or 'no data')[:60]})")
 
     cleaned = sorted({h for h in found if ctx.in_scope(h)})
     dropped = sorted(found - set(cleaned))
@@ -953,6 +1096,10 @@ def step_liveness(ctx: Ctx) -> StepResult:
     cleaned = read_lines(ctx.path("subdomains", "cleaned_subdomains.txt"))
     if not cleaned:
         return StepResult("liveness", "SKIP", time.time() - t0, detail="no subdomains to probe")
+    # Gateway: from here on hosts get real traffic, so check where they resolve.
+    cleaned, _ = scope_filter(ctx, cleaned, traffic=True)
+    if not cleaned:
+        return StepResult("liveness", "SKIP", time.time() - t0, detail="no subdomain passed the traffic check")
 
     alive: set[str] = set()
     httpx_bin = "httpx" if have("httpx") else ("httpx-toolkit" if have("httpx-toolkit") else None)
@@ -962,6 +1109,8 @@ def step_liveness(ctx: Ctx) -> StepResult:
         cmd = [httpx_bin, "-silent", "-ports", ports]
         if httpx_bin == "httpx":
             cmd += ["-threads", str(ctx.args.httpx_threads)]
+        if ctx.args.rate_limit:
+            cmd += ["-rl", str(ctx.args.rate_limit)]
         r = run_capture(cmd, timeout=ctx.tool_timeout(), input_text="\n".join(cleaned))
         for ln in r.stdout.splitlines():
             ln = ln.strip()
@@ -1007,6 +1156,8 @@ def step_profile_visual(ctx: Ctx) -> StepResult:
     if httpx_bin and alive:
         cmd = [httpx_bin, "-silent", "-status-code", "-title", "-tech-detect", "-server", "-content-length"] \
             if httpx_bin == "httpx" else [httpx_bin]
+        if ctx.args.rate_limit:
+            cmd += ["-rl", str(ctx.args.rate_limit)]
         r = run_capture(cmd, timeout=ctx.tool_timeout(), input_text="\n".join(alive))
         write_lines(ctx.path("subdomains", "httpx_profile.txt"), r.stdout.splitlines())
         notes.append("httpx-profile:ok" if r.ok else "httpx-profile:fail")
@@ -1031,18 +1182,24 @@ def step_ports(ctx: Ctx) -> StepResult:
     # the alive-URLs file straight through, as bug.sh's naabu call did
     # further down the parameter pipeline, makes naabu reject every target).
     alive_hosts = sorted({host_of(u) for u in read_lines(alive_file)}) if alive_file.exists() else []
+    alive_hosts, _ = scope_filter(ctx, alive_hosts, traffic=True)
     hosts_file = ctx.path("subdomains", "alive_hosts.txt")
     write_lines(hosts_file, alive_hosts)
     if have("naabu") and alive_hosts:
         r = run_capture(["naabu", "-list", str(hosts_file), "-top-ports", "1000", "-silent",
-                          "-c", str(ctx.args.naabu_concurrency)], timeout=ctx.tool_timeout(2))
+                          "-c", str(ctx.args.naabu_concurrency)]
+                         # port probes are single small packets: allow 20x the HTTP rate
+                         + (["-rate", str(ctx.args.rate_limit * 20)] if ctx.args.rate_limit else []),
+                         timeout=ctx.tool_timeout(2))
         lines = clean_tool_lines("naabu", r.stdout)
         write_lines(ctx.path("port_scanning", "naabu.txt"), lines)
         notes.append(f"naabu:{len(lines)} results" if r.ok else "naabu:fail")
     else:
         notes.append("naabu:skipped")
 
-    if have("rustscan"):
+    if have("rustscan") and not ctx.traffic_ok(ctx.domain):
+        notes.append("rustscan:skipped (apex not in scope)")
+    elif have("rustscan"):
         r = run_capture(["rustscan", "-a", ctx.domain, "--ulimit", "5000"], timeout=ctx.tool_timeout(2))
         # rustscan's startup banner is ASCII art + links with no stable text
         # pattern a denylist can reliably catch; its real signal lines always
@@ -1060,6 +1217,8 @@ def step_dirs(ctx: Ctx) -> StepResult:
     t0 = time.time()
     if not have("feroxbuster"):
         return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail="feroxbuster not installed")
+    if not ctx.traffic_ok(ctx.domain):
+        return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail=f"{ctx.domain} itself is not in scope")
 
     wordlist = "/usr/share/wordlists/dirbuster/directory-list-lowercase-2.3-medium.txt"
     if not Path(wordlist).exists():
@@ -1097,9 +1256,11 @@ def step_params(ctx: Ctx) -> StepResult:
         all_params.update(clean_urls(r.stdout.splitlines()))
         notes.append("gauplus:ok" if r.ok else "gauplus:fail")
 
-    if have("hakrawler") and alive:
-        r = run_capture(["hakrawler", "-d", "2", "-subs"], timeout=ctx.tool_timeout(),
-                         input_text=f"https://{ctx.domain}")
+    if have("hakrawler") and alive and ctx.traffic_ok(ctx.domain):
+        # -subs lets hakrawler wander onto sibling subdomains on its own; in
+        # strict mode (scope file / --deny) it must stay on the seed host.
+        r = run_capture(["hakrawler", "-d", "2"] + ([] if ctx.strict else ["-subs"]),
+                         timeout=ctx.tool_timeout(), input_text=f"https://{ctx.domain}")
         all_params.update(clean_urls(r.stdout.splitlines()))
         notes.append("hakrawler:ok" if r.ok else "hakrawler:fail")
 
@@ -1201,7 +1362,11 @@ def step_enrichment(ctx: Ctx) -> StepResult:
             # getJS/linkfinder ever ran. Its partial output (katana -silent
             # streams found URLs) is still kept if it hits that budget.
             katana_budget = max(10, min(ctx.args.katana_timeout, ctx.tool_timeout(2)))
-            r = run_capture(["katana", "-list", str(alive_file), "-d", "2", "-jc", "-kf", "all", "-silent"],
+            # katana's default field scope is the root domain, so it can crawl
+            # into excluded siblings; strict mode pins each crawl to its own host.
+            r = run_capture(["katana", "-list", str(alive_file), "-d", "2", "-jc", "-kf", "all", "-silent"]
+                            + (["-fs", "fqdn"] if ctx.strict else [])
+                            + (["-rl", str(ctx.args.rate_limit)] if ctx.args.rate_limit else []),
                              timeout=katana_budget)
             kept3, _ = scope_filter(ctx, clean_urls(r.stdout.splitlines()))
             all_params.update(kept3)
@@ -1241,7 +1406,10 @@ def step_enrichment(ctx: Ctx) -> StepResult:
             all_params.update(kept6)
             notes.append(f"subjs:+{len(kept6)}")
         if have("getJS") and alive_file.exists():
-            r = run_capture(["getJS", "-input", str(alive_file), "-complete", "-resolve"], timeout=ctx.tool_timeout())
+            # -resolve makes getJS request every JS URL it finds, including
+            # third-party CDNs; in strict mode only collect the URLs.
+            r = run_capture(["getJS", "-input", str(alive_file), "-complete"]
+                            + ([] if ctx.strict else ["-resolve"]), timeout=ctx.tool_timeout())
             kept7, _ = scope_filter(ctx, clean_urls(r.stdout.splitlines()))
             all_params.update(kept7)
             notes.append(f"getJS:+{len(kept7)}")
@@ -1507,7 +1675,8 @@ def step_deep_scanners(ctx: Ctx) -> StepResult:
         cand, _ = scope_filter(ctx, cand)
         if cand:
             cand_file = ctx.path("xss_candidates.txt")
-            write_lines(cand_file, sorted(set(cand)))
+            cand, _ = scope_filter(ctx, sorted(set(cand)), traffic=True)  # dalfox does its own DNS
+            write_lines(cand_file, cand)
             # --mass/--only-poc/--ignore-min-length do not exist on current
             # dalfox ("file" mode already scans every line of the list;
             # --silence is the real flag for quiet output).
@@ -1550,6 +1719,7 @@ def step_deep_scanners(ctx: Ctx) -> StepResult:
         sqli_cand, _ = scope_filter(ctx, sqli_cand)
         if sqli_cand:
             cand_file = ctx.path("sqli_candidates.txt")
+            sqli_cand, _ = scope_filter(ctx, sqli_cand, traffic=True)  # sqlmap does its own DNS
             write_lines(cand_file, sqli_cand[: ctx.args.limit or len(sqli_cand)])
             r = run_capture(["sqlmap", "-m", str(cand_file), "--batch", "--smart", "--level=1",
                               "--risk=1", "--timeout=10", "--output-dir", str(ctx.path("sqlmap_out", "x").parent)],
@@ -1661,7 +1831,7 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
     nuclei_complete = True
 
     if have("nuclei") and alive_file.exists():
-        hosts = read_lines(alive_file)
+        hosts, _ = scope_filter(ctx, read_lines(alive_file), traffic=True)
         # Scan in small chunks instead of one single call across every host:
         # on a real 359-host target, the full list can genuinely need ~13
         # hours (observed ~130s/host) - one giant call has no way to survive
@@ -1701,11 +1871,14 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
             write_lines(chunk_file, chunk)
             r = run_capture_tracked(
                 ["nuclei", "-l", str(chunk_file), "-tags", "exposure,misconfig,takeover",
-                 "-rate-limit", str(ctx.args.nuclei_rate), "-silent",
+                 "-rate-limit", str(min(ctx.args.nuclei_rate, ctx.args.rate_limit or ctx.args.nuclei_rate)), "-silent",
                  # Explicit, tighter than nuclei's own defaults (10s/1 retry/30
                  # errors) - bounds how long one slow/dead host can stall a
                  # chunk before nuclei gives up on it and moves on.
-                 "-timeout", "5", "-retries", "1", "-mhe", "10"],
+                 "-timeout", "5", "-retries", "1", "-mhe", "10"]
+                # Some templates follow redirects, possibly off-scope; strict
+                # mode turns redirects off for every HTTP template.
+                + (["-dr"] if ctx.strict else []),
                 timeout=chunk_budget, progress_path=ctx.path("nuclei_progress.txt"), progress_interval=60)
             append_lines(findings_file, r.stdout.splitlines())
             try:
@@ -2005,6 +2178,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--deny", default="",
                    help="comma-separated hosts/suffixes to hard-exclude even though they match the apex domain "
                         "(e.g. a bug-bounty program's explicitly out-of-scope assets)")
+    p.add_argument("--rate-limit", type=_positive_int, default=None,
+                   help="global requests/second cap passed to tools that support one (httpx/katana/nuclei -rl; "
+                        "naabu -rate gets 20x since port probes are single packets)")
+    p.add_argument("--scope-file", default=None,
+                   help="program scope file (+/- rules, wildcards, IP ranges; see scope_guard.py). Replaces the "
+                        "'apex + all subdomains' rule, blocks names resolving to private IPs, and keeps crawlers "
+                        "on their own host. Create one with: python3 bugbro_agent.py init")
     return p
 
 
@@ -2014,7 +2194,20 @@ def validate_domain(d: str) -> bool:
 
 def run_for_domain(domain: str, args: argparse.Namespace) -> int:
     workdir = resolve_workdir(domain, args.workdir)
-    ctx = Ctx(args, domain, workdir)
+    try:
+        ctx = Ctx(args, domain, workdir)
+    except ScopeError as e:
+        err(f"scope file error: {e}")
+        return 2
+    if ctx.guard is not None:
+        apex = ctx.domain
+        covered = ctx.guard.check_host(apex, resolve=False).allowed or any(
+            r.allow and r.kind in ("host", "wildcard") and (r.value == apex or r.value.endswith("." + apex))
+            for r in ctx.guard.rules)
+        if not covered:
+            err(f"{apex} is not covered by the scope file {ctx.guard.source}")
+            return 2
+        log(f"scope file: {ctx.guard.source} (sha256 {ctx.guard.sha256[:12]})")
     ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     resume = args.resume

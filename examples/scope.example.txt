@@ -1,0 +1,22 @@
+# Example scope for a bug bounty program.
+# Copy this to scope.txt and replace it with YOUR program's scope.
+# Read the program page carefully: anything not listed with + cannot be touched.
+
+# In scope
++ example.com
++ *.example.com
++ api.example-partner.com
+
+# Out of scope (always wins, also blocks everything under it)
+- admin.example.com
+- *.corp.example.com
+- status.example.com          # hosted by a third party
+- 203.0.113.0/24              # office network, explicitly excluded
+
+# Program rules, translated to settings
+light       = allow   # normal browsing-style requests are fine
+active      = ask     # scanners, fuzzing and POST/PUT/DELETE: ask me every time
+rate        = 3       # the program asks for at most ~3 requests/second
+budget      = 3000    # stop the agent's own requests after this many per session
+private_ips = deny    # never follow a name into an internal network
+resolved_ips = public # 'listed' = names must resolve inside a + IP range (internal pentests)
