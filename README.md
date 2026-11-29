@@ -483,6 +483,8 @@ python3 bugbro.py example.com --scope-file scope.txt    # follow a program's exa
 | `--brain off\|notes\|light\|active` | Highest level for the smart step (default: `active` in Deep, `light` in Quick) |
 | `--brain-budget N` | Most extra requests the smart step may send (default: 250) |
 | `--fuzz-all` | Send every test to every link input, instead of only the inputs whose name fits the test |
+| `--oast` | Listen for SSRF callbacks with `interactsh-client`. Each test request gets its own token, so a callback points to one exact link and input: an HTTP callback is **CONFIRMED**, a DNS-only one is **LIKELY**. Use your own server with `--oast-server` (a public server sees the target's links) |
+| `--collect-oast FILE` | Match callbacks that arrived later (an `interactsh-client -json` file) with an earlier scan's tokens. Sends nothing |
 | `--json` | Print only the final report, as JSON |
 | `--events` | Print one JSON line for each step, command, saved file and request (the web page uses this) |
 
@@ -501,7 +503,14 @@ Write that list in a small text file. `+` means allowed. `-` means not allowed.
 + example.com
 + *.example.com          # every sub-website of example.com
 - admin.example.com      # never touch this one, or anything under it
+
+ports      = 80,443                # only these ports
+not_before = 2026-12-01T09:00Z     # the testing window, in UTC
+not_after  = 2026-12-14T18:00Z
+prohibited = takeover,deep         # things that are never allowed
 ```
+
+`ports`, `not_before`/`not_after` and `prohibited` are **hard limits**: nothing can widen them, not even an approval. Outside the window Bugbro does not start at all.
 
 With a scope file, Bugbro also refuses website names that point to private or internal addresses, and keeps its crawlers on the right websites.
 See [`examples/scope.example.txt`](examples/scope.example.txt). On the web page, paste the same rules under **Advanced options**.
@@ -517,6 +526,8 @@ See [`examples/scope.example.txt`](examples/scope.example.txt). On the web page,
 - The AI can only touch what your scope file allows. Code checks this. It does not depend on the AI behaving well.
 - Risky actions, like port scans or sending forms, need **your** approval first.
 - Everything the AI does is written to a log. You can turn the log into a report for the program or your client.
+- Every result says what to do next, and every refusal says why with a fixed code (like `port_not_allowed`) and "do not retry".
+- A lead must quote the exact text of a response Bugbro saved, or it is marked **unverified**. The `coverage` tool shows what was done, straight from the log.
 - The AI can also run the smart step: `smart` (light checks) or `smart_active` (needs your approval). It never goes above the level you approved, and every smart decision goes into the log.
 
 ```bash

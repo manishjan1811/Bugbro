@@ -21,6 +21,12 @@ A scope file is plain text, the way bug bounty programs write scope:
     private_ips = deny       # names that resolve to private/internal IPs: deny | allow
     resolved_ips = public    # public: any public IP is fine | listed: must be inside a + IP range
 
+    # optional hard limits: nothing, not even a human approval, can widen these
+    ports       = 80,443,8443          # only these ports (ranges like 8000-8100 work too)
+    not_before  = 2026-12-01T09:00Z    # the engagement window, in UTC
+    not_after   = 2026-12-14T18:00Z
+    prohibited  = takeover,deep        # action classes that are never allowed (see ACTION_CLASSES)
+
 Decisions are made on the *name* first (rules), then on the *addresses the
 name resolves to*: an in-scope name that resolves to 127.0.0.1, 10.x,
 169.254.169.254 or another non-public address is blocked unless that range
@@ -30,6 +36,7 @@ record from turning "scan app.example.com" into "scan your own router".
 from __future__ import annotations
 
 import concurrent.futures as cf
+import calendar
 import hashlib
 import ipaddress
 import re
@@ -56,7 +63,26 @@ DEFAULT_SETTINGS = {
     "budget": 5000,
     "private_ips": "deny",
     "resolved_ips": "public",
+    "ports": None,         # None = any port; else a tuple of (low, high) ranges
+    "not_before": None,    # epoch seconds (UTC) or None
+    "not_after": None,
+    "prohibited": (),      # action classes that are never allowed
 }
+
+# Action classes a scope file can prohibit, and the Bugbro pipeline steps each one covers.
+# The names match bugbro_agent.py's run_bugbro steps; "http_write" is POST/PUT/PATCH/DELETE
+# through http_request; "probe_hosts" and "http_request" are those agent tools.
+ACTION_CLASSES = {
+    "nmap": ("01_nmap",), "subdomains": ("02_subdomains",), "liveness": ("03_liveness",),
+    "ports": ("05_ports",), "dirs": ("06_dirs",), "params": ("07_params",), "enrich": ("08_enrich",),
+    "crawl": (), "regex": ("09_regex",), "active_checks": ("10_tierA",), "deep": ("11_deep",),
+    "secretfinder": ("12_secretfinder",), "takeover": ("13_takeover",), "smart": ("13b_brain",),
+    "smart_active": (), "http_write": (), "probe_hosts": (), "http_request": (),
+}
+
+# Stable reason codes for refusals (Decision.code, and the agent's "rule" field).
+REASON_CODES = ("ok", "invalid_target", "out_of_scope", "private_ip", "dns_failure", "port_not_allowed",
+                "outside_window", "prohibited")
 
 
 class ScopeError(ValueError):
@@ -86,10 +112,15 @@ class Decision:
     reason: str
     rule: Optional[str] = None
     ips: List[str] = field(default_factory=list)
+    code: str = ""   # stable reason code (REASON_CODES); "ok" when allowed
+
+    def __post_init__(self) -> None:
+        if not self.code:
+            self.code = "ok" if self.allowed else "out_of_scope"
 
     def as_dict(self) -> dict:
         return {"target": self.target, "host": self.host, "allowed": self.allowed,
-                "reason": self.reason, "rule": self.rule, "ips": self.ips}
+                "reason": self.reason, "rule": self.rule, "ips": self.ips, "code": self.code}
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +294,28 @@ def _parse_setting(key: str, value: str, lineno: int):
         if value not in ("public", "listed"):
             raise ScopeError(f"line {lineno}: resolved_ips must be public or listed")
         return key, value
+    if key == "ports":
+        ranges = []
+        for part in value.replace(" ", "").split(","):
+            if not part:
+                continue
+            m = re.match(r"^(\d{1,5})(?:-(\d{1,5}))?$", part)
+            lo, hi = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (0, 0)
+            if not m or not 1 <= lo <= hi <= 65535:
+                raise ScopeError(f"line {lineno}: ports must look like 80,443,8000-8100 (got {part!r})")
+            ranges.append((lo, hi))
+        if not ranges:
+            raise ScopeError(f"line {lineno}: ports needs at least one port")
+        return key, tuple(ranges)
+    if key in ("not_before", "not_after"):
+        return key, _parse_utc(value, lineno, end_of_day=(key == "not_after"))
+    if key == "prohibited":
+        names = tuple(sorted({x.strip() for x in value.split(",") if x.strip()}))
+        bad = [x for x in names if x not in ACTION_CLASSES]
+        if bad or not names:
+            raise ScopeError(f"line {lineno}: unknown prohibited action class(es) {bad or value!r}; "
+                             f"known: {', '.join(sorted(ACTION_CLASSES))}")
+        return key, names
     if key == "rate":
         try:
             r = float(value)
@@ -278,6 +331,24 @@ def _parse_setting(key: str, value: str, lineno: int):
     if b < 1:
         raise ScopeError(f"line {lineno}: budget must be at least 1")
     return key, b
+
+
+def _parse_utc(value: str, lineno: int, end_of_day: bool = False) -> float:
+    """'2026-12-01T09:00Z', '2026-12-01 09:00' (UTC) or '2026-12-01' -> epoch seconds.
+    A bare date means the start of that day, or for not_after the end of it."""
+    v = value.strip().upper().replace("T", " ").rstrip("Z").strip()
+    for fmt, is_date in (("%Y-%m-%d %H:%M:%S", False), ("%Y-%m-%d %H:%M", False), ("%Y-%m-%d", True)):
+        try:
+            t = time.strptime(v, fmt)
+        except ValueError:
+            continue
+        secs = float(calendar.timegm(t))
+        return secs + 86400 if (is_date and end_of_day) else secs
+    raise ScopeError(f"line {lineno}: dates must look like 2026-12-01T09:00Z or 2026-12-01 (UTC), got {value!r}")
+
+
+def _fmt_utc(secs: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(secs))
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +367,8 @@ class ScopeGuard:
             raise ScopeError("the scope has no '+' (in scope) rules")
         if settings.get("resolved_ips") == "listed" and not any(r.allow and r.kind == "net" for r in rules):
             raise ScopeError("resolved_ips = listed needs at least one '+' IP range")
+        if settings.get("not_before") and settings.get("not_after") and settings["not_before"] >= settings["not_after"]:
+            raise ScopeError("not_before must be earlier than not_after")
         self.text = text
         self.rules = rules
         self.settings = dict(DEFAULT_SETTINGS, **settings)
@@ -360,21 +433,54 @@ class ScopeGuard:
         return None, None
 
     def _ip_verdict(self, ip: IPAddr) -> Tuple[bool, str, Optional[Rule]]:
+        ok, why, rule, _code = self._ip_verdict_code(ip)
+        return ok, why, rule
+
+    def _ip_verdict_code(self, ip: IPAddr) -> Tuple[bool, str, Optional[Rule], str]:
         inner = _embedded_v4(ip)
         if inner is not None:  # judge the IPv4 address it really reaches
-            ok, why, rule = self._ip_verdict(inner)
-            return ok, f"{ip} embeds {why}", rule
+            ok, why, rule, code = self._ip_verdict_code(inner)
+            return ok, f"{ip} embeds {why}", rule, code
         verdict, rule = self._match_ip(ip)
         if verdict is False:
-            return False, f"{ip} is listed as out of scope", rule
+            return False, f"{ip} is listed as out of scope", rule, "out_of_scope"
         if verdict is True:
-            return True, f"{ip} is inside an in-scope range", rule
+            return True, f"{ip} is inside an in-scope range", rule, "ok"
         if self.settings["resolved_ips"] == "listed":
-            return False, f"{ip} is not inside any in-scope IP range (resolved_ips = listed)", None
+            return False, f"{ip} is not inside any in-scope IP range (resolved_ips = listed)", None, "out_of_scope"
         if not ip.is_global and self.settings["private_ips"] == "deny":
             return False, (f"{ip} is a private/internal/reserved address; requests would hit your own "
-                           f"network or cloud metadata, not the target (list it with a + rule if intended)"), None
-        return True, f"{ip} is a public address", None
+                           f"network or cloud metadata, not the target (list it with a + rule if intended)"), None, \
+                "private_ip"
+        return True, f"{ip} is a public address", None, "ok"
+
+    # -- hard limits: ports, engagement window, prohibited actions ---------------
+    def port_allowed(self, port: int) -> bool:
+        ranges = self.settings.get("ports")
+        return not ranges or any(lo <= int(port) <= hi for lo, hi in ranges)
+
+    def ports_text(self) -> str:
+        ranges = self.settings.get("ports") or ()
+        return ",".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in ranges) or "any"
+
+    def allowed_ports(self, wanted: Iterable[int]) -> List[int]:
+        return [p for p in wanted if self.port_allowed(p)]
+
+    def window_problem(self, now: Optional[float] = None) -> Optional[str]:
+        """None inside the engagement window, else a sentence saying why not."""
+        now = time.time() if now is None else now
+        nb, na = self.settings.get("not_before"), self.settings.get("not_after")
+        if nb and now < nb:
+            return f"the engagement window starts at {_fmt_utc(nb)}"
+        if na and now >= na:
+            return f"the engagement window ended at {_fmt_utc(na)}"
+        return None
+
+    def prohibited(self, action_class: str) -> bool:
+        return action_class in (self.settings.get("prohibited") or ())
+
+    def prohibited_tags(self) -> set:
+        return {t for c in (self.settings.get("prohibited") or ()) for t in ACTION_CLASSES.get(c, ())}
 
     # -- DNS ----------------------------------------------------------------
     @staticmethod
@@ -408,18 +514,28 @@ class ScopeGuard:
 
     # -- public API ---------------------------------------------------------
     def check_host(self, target: str, resolve: bool = True) -> Decision:
+        """resolve=False: is the NAME in scope (data filtering, no DNS, no time window).
+        resolve=True: may traffic go there NOW (DNS checked, engagement window enforced)."""
+        if resolve:
+            closed = self.window_problem()
+            if closed:
+                try:
+                    host = host_of_target(target)
+                except ValueError:
+                    host = ""
+                return Decision(False, target, host, f"outside the engagement window: {closed}", code="outside_window")
         try:
             host = host_of_target(target)
         except ValueError as e:
-            return Decision(False, target, "", f"invalid target: {e}")
+            return Decision(False, target, "", f"invalid target: {e}", code="invalid_target")
         ip = _as_ip(host)
         if ip is not None:
-            ok, why, rule = self._ip_verdict(ip)
+            ok, why, rule, code = self._ip_verdict_code(ip)
             if ok and rule is None and not any(r.kind == "net" and r.allow for r in self.rules):
                 return Decision(False, target, host, "raw IP addresses are only in scope when an IP range is listed")
             if ok and rule is None:
                 return Decision(False, target, host, f"{ip} is not inside any in-scope IP range")
-            return Decision(ok, target, host, why, str(rule) if rule else None, [str(ip)])
+            return Decision(ok, target, host, why, str(rule) if rule else None, [str(ip)], code=code)
         verdict, rule = self._match_name(host)
         if verdict is False:
             return Decision(False, target, host, "matches an out-of-scope rule", str(rule))
@@ -431,24 +547,27 @@ class ScopeGuard:
         if not ips:  # fail closed: we cannot verify where this name points
             return Decision(False, target, host,
                             f"name is in scope but {err or 'it has no DNS records'}; refusing because the "
-                            f"address cannot be verified", str(rule))
+                            f"address cannot be verified", str(rule), code="dns_failure")
         for a in ips:
             ipa = _as_ip(a)
             if ipa is None:
                 continue
-            ok, why, _ = self._ip_verdict(ipa)
+            ok, why, _, code = self._ip_verdict_code(ipa)
             if not ok:
                 return Decision(False, target, host, f"name is in scope but resolves to a blocked address: {why}",
-                                str(rule), ips)
+                                str(rule), ips, code=code)
         return Decision(True, target, host, "in scope; all resolved addresses allowed", str(rule), ips)
 
     def check_url(self, url: str, resolve: bool = True) -> Decision:
         try:
-            parse_url(url)
+            _, _, port, _ = parse_url(url)
         except ValueError as e:
-            return Decision(False, url, "", f"invalid URL: {e}")
+            return Decision(False, url, "", f"invalid URL: {e}", code="invalid_target")
         d = self.check_host(url, resolve=resolve)
         d.target = url
+        if d.allowed and not self.port_allowed(port):
+            return Decision(False, url, d.host, f"port {port} is not allowed (ports = {self.ports_text()})",
+                            d.rule, d.ips, code="port_not_allowed")
         return d
 
     def prefetch(self, hosts: Iterable[str]) -> None:
@@ -488,7 +607,15 @@ class ScopeGuard:
             "sha256": self.sha256,
             "in_scope": [str(r) for r in self.rules if r.allow],
             "out_of_scope": [str(r) for r in self.rules if not r.allow],
-            "settings": self.settings,
+            "settings": {k: v for k, v in self.settings.items() if k not in ("ports", "not_before", "not_after")},
+            "hard_limits": {
+                "ports": self.ports_text(),
+                "not_before": _fmt_utc(self.settings["not_before"]) if self.settings.get("not_before") else None,
+                "not_after": _fmt_utc(self.settings["not_after"]) if self.settings.get("not_after") else None,
+                "window_now": self.window_problem() or "open",
+                "prohibited": list(self.settings.get("prohibited") or ()),
+                "note": "Hard limits cannot be widened by any approval.",
+            },
             "notes": [
                 "'*.example.com' covers subdomains only; list 'example.com' separately for the apex.",
                 "A '-' rule also blocks every subdomain under it, and always wins over '+'.",
@@ -517,6 +644,13 @@ rate        = 5       # max requests per second, per host
 budget      = 5000    # max requests per agent session
 private_ips = deny    # in-scope names resolving to private/internal IPs: deny | allow
 resolved_ips = public # public: any public IP | listed: resolved IPs must be inside a + IP range
+
+# Hard limits (optional). Nothing, not even a human approval, can widen these.
+# ports      = 80,443,8443          # only these ports (ranges like 8000-8100 work too)
+# not_before = 2026-12-01T09:00Z    # engagement window start, UTC
+# not_after  = 2026-12-14T18:00Z    # engagement window end, UTC
+# prohibited = takeover,deep        # never: nmap ports dirs params crawl active_checks deep takeover
+#                                   #        smart_active http_write ... (see ACTION_CLASSES)
 """
 
 

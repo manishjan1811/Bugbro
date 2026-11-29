@@ -924,9 +924,9 @@ class LiveBase(unittest.TestCase):
         self.site.close()
         self.td.cleanup()
 
-    def ctx(self, *extra, dns=None, apex=False):
+    def ctx(self, *extra, dns=None, apex=False, scope_extra=""):
         sp = Path(self.td.name) / "scope.txt"
-        sp.write_text("+ *.example.com\n+ 127.0.0.1\n" + ("+ example.com\n" if apex else ""))
+        sp.write_text("+ *.example.com\n+ 127.0.0.1\n" + ("+ example.com\n" if apex else "") + scope_extra)
         args = self.bugbro.build_parser().parse_args(["example.com", "--scope-file", str(sp), "--yes", *extra])
         work = Path(self.td.name) / "work"
         work.mkdir(exist_ok=True)

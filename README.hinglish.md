@@ -485,6 +485,8 @@ python3 bugbro.py example.com --scope-file scope.txt    # program ka exact scope
 | `--brain off\|notes\|light\|active` | Smart step ka sabse upar ka level (default: Deep me `active`, Quick me `light`) |
 | `--brain-budget N` | Smart step zyada se zyada kitni extra requests bheje (default: 250) |
 | `--fuzz-all` | Har test har link input ko bhejo, sirf un inputs ko nahi jinka naam test se match karta hai |
+| `--oast` | `interactsh-client` se SSRF callbacks suno. Har test request ka apna token hota hai, to callback ek exact link aur input batata hai: HTTP callback **CONFIRMED**, sirf DNS wala **LIKELY**. Apna server `--oast-server` se do (public server target ke links dekh leta hai) |
+| `--collect-oast FILE` | Baad me aaye callbacks (`interactsh-client -json` file) ko pichhle scan ke tokens se milao. Kuch nahi bhejta |
 | `--json` | Sirf aakhri report JSON me print karo |
 | `--events` | Har step, command, saved file aur request ki ek JSON line print karo (web page yahi use karta hai) |
 
@@ -503,7 +505,14 @@ Wo list ek chhoti text file me likho. `+` matlab allowed. `-` matlab not allowed
 + example.com
 + *.example.com          # example.com ki saari sub-websites
 - admin.example.com      # ise (aur iske neeche kuch bhi) kabhi mat chhuo
+
+ports      = 80,443                # sirf ye ports
+not_before = 2026-12-01T09:00Z     # testing ka time, UTC me
+not_after  = 2026-12-14T18:00Z
+prohibited = takeover,deep         # jo kabhi allowed nahi
 ```
+
+`ports`, `not_before`/`not_after` aur `prohibited` **hard limits** hain: inhe koi nahi badha sakta, approval bhi nahi. Time window ke bahar Bugbro shuru hi nahi hota.
 
 Scope file ke saath Bugbro un website names ko bhi mana kar deta hai jo private ya internal addresses pe point karte hain, aur apne crawlers ko sahi websites pe hi rakhta hai.
 Example: [`examples/scope.example.txt`](examples/scope.example.txt). Web page pe yahi rules **Advanced options** me paste karo.
@@ -519,6 +528,8 @@ Example: [`examples/scope.example.txt`](examples/scope.example.txt). Web page pe
 - AI sirf wahi chhu sakta hai jo tumhari scope file allow karti hai. Ye code check karta hai, AI ke bharose nahi.
 - Risky kaam, jaise port scan ya forms bhejna, pehle **tumhari** approval maangte hain.
 - AI ka har kaam ek log me likha jata hai. Us log se program ya client ke liye report bana sakte ho.
+- Har result batata hai aage kya karna hai, aur har mana kiya kaam ek fixed code (jaise `port_not_allowed`) aur "dobara mat try karo" ke saath wajah batata hai.
+- Lead me Bugbro ke save kiye response ka exact text quote karna padta hai, warna wo **unverified** maani jati hai. `coverage` tool seedha log se batata hai kya-kya hua.
 - AI smart step bhi chala sakta hai: `smart` (light checks) ya `smart_active` (tumhari approval chahiye). Ye tumhare approve kiye level se upar kabhi nahi jata, aur har smart decision log me jata hai.
 
 ```bash

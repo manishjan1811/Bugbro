@@ -174,7 +174,10 @@ class AgentE2E(unittest.TestCase):
         tools = {t["name"] for t in self.c.rpc("tools/list")["result"]["tools"]}
         self.assertEqual(tools, {"get_scope", "check_targets", "find_subdomains", "probe_hosts", "http_request",
                                  "analyze_security_headers", "historical_urls", "run_bugbro", "job_status",
-                                 "read_job_file", "stop_job", "audit_log"})
+                                 "read_job_file", "stop_job", "audit_log", "search_job_file", "record_lead",
+                                 "coverage"})
+        listed = self.c.rpc("tools/list")["result"]["tools"]
+        self.assertTrue(all(t["outputSchema"]["required"] == ["status"] for t in listed))  # 2025-06-18 client
         self.assertNotIn("execute_command", tools)
 
     def test_02_scope_and_checks(self):
@@ -194,7 +197,7 @@ class AgentE2E(unittest.TestCase):
     def test_03_get_in_scope(self):
         r, err = self.c.call("http_request", url=f"{self.base}/")
         self.assertFalse(err)
-        self.assertEqual(r["status"], 200)
+        self.assertEqual(r["http_status"], 200)
         self.assertIn("Test Target", r["untrusted_body"])
         self.assertEqual(len(HITS), 1)
 
@@ -207,7 +210,7 @@ class AgentE2E(unittest.TestCase):
 
     def test_05_in_scope_redirect_is_followed(self):
         r, _ = self.c.call("http_request", url=f"{self.base}/redir-in")
-        self.assertEqual(r["status"], 200)
+        self.assertEqual(r["http_status"], 200)
         self.assertEqual([h[1] for h in HITS], ["/redir-in", "/"])
 
     def test_06_out_of_scope_never_contacted(self):
@@ -250,7 +253,7 @@ class AgentE2E(unittest.TestCase):
         a["status"] = "approved"
         f.write_text(json.dumps(a))
         r3, _ = self.c.call("http_request", url=f"{self.base}/echo", method="POST", body="hi", approval_id=aid)
-        self.assertEqual(r3["status"], 200)
+        self.assertEqual(r3["http_status"], 200)
         self.assertIn("echo:hi", r3["untrusted_body"])
         r4, _ = self.c.call("http_request", url=f"{self.base}/echo", method="POST", body="hi", approval_id=aid)
         self.assertEqual(r4["status"], "approval_invalid")  # single use
@@ -258,7 +261,7 @@ class AgentE2E(unittest.TestCase):
 
     def test_08b_host_header_rules(self):
         r, _ = self.c.call("http_request", url=f"{self.base}/", headers={"Host": "app.example.com"})
-        self.assertEqual(r["status"], 200)
+        self.assertEqual(r["http_status"], 200)
         self.assertEqual(HITS[-1][2], "app.example.com")
         HITS.clear()
         r, _ = self.c.call("http_request", url=f"{self.base}/", headers={"host": "someone-else.org"})
@@ -299,7 +302,7 @@ class AgentE2E(unittest.TestCase):
         self.assertTrue(err)
         r, _ = self.c.call("http_request", url=f"{self.base}/?token=abc123&q=1",
                            headers={"X-CSRF-Token": "s3cr3t-value", "Api-Key": "k3y-value"})
-        self.assertEqual(r["status"], 200)
+        self.assertEqual(r["http_status"], 200)
         log = (self.state / "audit.jsonl").read_text()
         for secret in ("s3cr3t-value", "k3y-value", "abc123"):
             self.assertNotIn(secret, log)
@@ -309,7 +312,7 @@ class AgentE2E(unittest.TestCase):
         for path in ("/charset-undefined", "/charset-idna"):
             r, err = self.c.call("http_request", url=f"{self.base}{path}")
             self.assertFalse(err, path)
-            self.assertEqual(r["status"], 200)
+            self.assertEqual(r["http_status"], 200)
         r, err = self.c.call("probe_hosts", hosts=["127.0.0.1"], ports=[self.port])
         self.assertFalse(err)
         self.assertEqual(r["alive"], 1)
@@ -333,7 +336,8 @@ class AgentE2E(unittest.TestCase):
         self.assertEqual(r["status"], "approval_required")
         r, err = self.c.call("run_bugbro", domain="evil.org", steps=["subdomains"])
         self.assertTrue(err)
-        self.assertIn("not related", r)
+        self.assertEqual(r["status"], "error")
+        self.assertIn("not related", r["error"])
 
     def test_10_audit_chain(self):
         r, _ = self.c.call("audit_log", limit=5)
@@ -399,7 +403,7 @@ class ElicitationE2E(unittest.TestCase):
                 HITS.clear()
                 c.elicit_answer = {"action": "accept", "content": {"approve": True}}
                 r, _ = c.call("http_request", url=f"http://127.0.0.1:{port}/x", method="POST", body="a")
-                self.assertEqual(r["status"], 200)
+                self.assertEqual(r["http_status"], 200)
                 self.assertIn("POST http://127.0.0.1", c.elicit_messages[0])
                 c.elicit_answer = {"action": "decline"}
                 r, err = c.call("http_request", url=f"http://127.0.0.1:{port}/x", method="DELETE")
@@ -425,7 +429,7 @@ class ElicitationE2E(unittest.TestCase):
                 c.elicit_answer = {"action": "accept", "content": {"approve": True}}
                 HITS.clear()
                 r, _ = c.call("http_request", url=f"http://127.0.0.1:{port}/redir307", method="POST", body="a")
-                self.assertEqual(r["status"], 307)
+                self.assertEqual(r["http_status"], 307)
                 self.assertEqual([h[1] for h in HITS], ["/redir307"])
             finally:
                 c.close()
@@ -490,7 +494,7 @@ class InProcess(unittest.TestCase):
                 HITS.clear()
                 r, refused = a.call("http_request", {"url": f"http://app.example.com:{port}/"})
                 self.assertFalse(refused)
-                self.assertEqual(r["status"], 200)
+                self.assertEqual(r["http_status"], 200)
                 self.assertEqual(HITS[0][2], f"app.example.com:{port}")  # right Host header, pinned socket
         finally:
             srv.shutdown()
@@ -724,8 +728,12 @@ class InProcess(unittest.TestCase):
             resp = server.respond({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                    "params": {"name": "audit_log", "arguments": {"limit": 500}}})
             text = resp["result"]["content"][0]["text"]
-            self.assertLessEqual(len(text), bugbro_agent.MAX_RESULT_CHARS + 200)
-            self.assertIn("result truncated", text)
+            self.assertLessEqual(len(text), bugbro_agent.RECEIPT_CHARS + 300)
+            rec = json.loads(text)  # always complete, valid JSON: lists are shortened inside it
+            self.assertTrue(rec["truncated"])
+            self.assertGreater(rec["omitted"]["recent"], 200)
+            self.assertEqual(rec["total_entries"], 301)
+            self.assertEqual(resp["result"]["structuredContent"], rec)  # same receipt, as structured output
 
     def test_job_status_can_wait_for_the_job(self):
         with tempfile.TemporaryDirectory() as td:

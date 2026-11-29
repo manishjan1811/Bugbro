@@ -325,6 +325,16 @@ class Ctx:
             return self.guard.check_host(h, resolve=False).allowed
         return in_scope(h, self.domain)
 
+    def port_ok(self, port: int) -> bool:
+        """The scope file's 'ports =' hard limit (any port without a scope file)."""
+        return self.guard is None or self.guard.port_allowed(port)
+
+    def ports_limited(self) -> bool:
+        return self.guard is not None and bool(self.guard.settings.get("ports"))
+
+    def prohibited(self, action_class: str) -> bool:
+        return self.guard is not None and self.guard.prohibited(action_class)
+
     def traffic_ok(self, host: str) -> bool:
         """May we send packets to this host right now? With --scope-file this
         also resolves it and refuses private/internal or out-of-scope addresses
@@ -511,7 +521,13 @@ def scope_filter(ctx: Ctx, lines: list[str], traffic: bool = False) -> tuple[lis
         check = ctx.traffic_ok
     for ln in lines:
         h = host_of(ln) if "://" in ln else ln
-        (keep if check(h) else drop).append(ln)
+        ok_ = check(h)
+        if ok_ and traffic and "://" in ln and ctx.ports_limited():
+            try:
+                ok_ = ctx.port_ok(_strict_parse_url(ln)[2])
+            except ValueError:
+                ok_ = False
+        (keep if ok_ else drop).append(ln)
     ctx.record_oos(drop)
     return keep, drop
 
@@ -956,6 +972,13 @@ def _guarded_conn_class(req, pinned_cls, plain_cls):
     d = _PIN_GUARD.check_host(target, resolve=True)
     if not d.allowed:
         raise urllib.error.URLError(f"refused by scope guard: {target}: {d.reason}")
+    try:
+        port = _strict_parse_url(req.full_url)[2]
+    except ValueError:
+        raise urllib.error.URLError(f"refused by scope guard: ambiguous URL {req.full_url!r}") from None
+    if not _PIN_GUARD.port_allowed(port):
+        raise urllib.error.URLError(f"refused by scope guard: port {port} is not allowed "
+                                    f"(ports = {_PIN_GUARD.ports_text()})")
     if host_of("http://" + req.host) != target:  # going through a proxy
         return plain_cls
     ip = next((a for a in d.ips if ":" not in a), d.ips[0] if d.ips else None)
@@ -1345,6 +1368,8 @@ def step_nmap(ctx: Ctx) -> StepResult:
     cmd = ["nmap", "-sV", "-sC", "-T4", "-Pn", "-oA", str(out_dir / "nmap_initial"),
            "-iL", str(targets_file)] if ips else \
           ["nmap", "-sV", "-sC", "-T4", "-Pn", "-oA", str(out_dir / "nmap_initial"), ctx.domain]
+    if ctx.ports_limited():  # the scope file's hard 'ports =' limit
+        cmd[1:1] = ["-p", ctx.guard.ports_text()]
     r = run_capture(cmd, timeout=ctx.tool_timeout(3))
 
     gnmap = out_dir / "nmap_initial.gnmap"
@@ -1463,6 +1488,12 @@ def step_liveness(ctx: Ctx) -> StepResult:
     alive: set[str] = set()
     httpx_bin = "httpx" if have("httpx") else ("httpx-toolkit" if have("httpx-toolkit") else None)
     ports = "80,8080,8000,8888,443,8443,9000,9080,9090,9443"
+    if ctx.ports_limited():
+        allowed = [p for p in ports.split(",") if ctx.port_ok(int(p))]
+        if not allowed:
+            return StepResult("liveness", "SKIP", time.time() - t0,
+                              detail=f"none of the probe ports are allowed (ports = {ctx.guard.ports_text()})")
+        ports = ",".join(allowed)
 
     if httpx_bin:
         cmd = [httpx_bin, "-silent", "-ports", ports]
@@ -1479,6 +1510,8 @@ def step_liveness(ctx: Ctx) -> StepResult:
         warn("neither httpx nor httpx-toolkit found; falling back to a plain TCP/HTTP check")
         for h in cleaned:
             for scheme, port in (("https", 443), ("http", 80)):
+                if not ctx.port_ok(port):
+                    continue
                 f = http_fetch(f"{scheme}://{h}", timeout=5, allow_redirects=False)
                 if f.status and f.status != 0:
                     alive.add(f"{scheme}://{h}")
@@ -1658,7 +1691,9 @@ def step_ports(ctx: Ctx) -> StepResult:
     hosts_file = ctx.path("port_scanning", "naabu_targets.txt")
     write_lines(hosts_file, scan_hosts)
     if have("naabu") and scan_hosts:
-        r = run_capture(["naabu", "-list", str(hosts_file), "-top-ports", "1000", "-silent",
+        r = run_capture(["naabu", "-list", str(hosts_file)]
+                        + (["-p", ctx.guard.ports_text()] if ctx.ports_limited() else ["-top-ports", "1000"])
+                        + ["-silent",
                           "-c", str(ctx.args.naabu_concurrency)]
                          # port probes are single small packets: allow 20x the HTTP rate
                          + (["-rate", str(ctx.args.rate_limit * 20)] if ctx.args.rate_limit else []),
@@ -1673,6 +1708,8 @@ def step_ports(ctx: Ctx) -> StepResult:
         notes.append("rustscan:skipped (apex not in scope)")
     elif have("rustscan") and "waf" in tags.get(ctx.domain, set()):
         notes.append("rustscan:skipped (apex is behind a WAF/CDN)")
+    elif have("rustscan") and ctx.ports_limited():
+        notes.append("rustscan:skipped (the scope file limits ports; naabu covers them)")
     elif have("rustscan"):
         r = run_capture(["rustscan", "-a", ctx.domain, "--ulimit", "5000"], timeout=ctx.tool_timeout(2))
         # rustscan's startup banner is ASCII art + links with no stable text
@@ -1725,6 +1762,8 @@ def step_dirs(ctx: Ctx) -> StepResult:
     if not ctx.traffic_ok(ctx.domain):
         return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail=f"{ctx.domain} itself is not in scope")
 
+    if not ctx.port_ok(443):
+        return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail="port 443 is not allowed by the scope file")
     if "waf" in brain.collect_host_tags(ctx.workdir).get(ctx.domain, set()):
         return StepResult("dir-fuzz", "SKIP", time.time() - t0,
                           detail=f"{ctx.domain} is behind a WAF/CDN (04_visual profile); brute-forcing folders "
@@ -1894,7 +1933,7 @@ def step_enrichment(ctx: Ctx) -> StepResult:
         all_params.update(kept2)
         notes.append(f"openapi:+{len(kept2)}")
 
-        if ctx.args.no_katana:
+        if ctx.args.no_katana or ctx.prohibited("crawl"):
             # katana is the only ACTIVE deep-crawler in enrichment; --no-katana
             # gives a lighter/faster run with a smaller footprint (at the cost of
             # the JS/crawl-only endpoints only it finds).
@@ -2150,17 +2189,33 @@ def step_tierA(ctx: Ctx) -> StepResult:
     notes.append("routing:all parameters (--fuzz-all)" if fuzz_all else
                  f"routing:ssrf={len(ssrf_targets)} lfi={len(lfi_targets)} nosql={len(nosql_targets)} "
                  f"of {len(fuzz_in_scope)}")
-    if ssrf_targets and ctx.args.oast_root:
+    oast_root = ctx.args.oast_root
+    session = None
+    if ssrf_targets and not oast_root and getattr(ctx.args, "oast", False):
+        session = OastSession(ctx)
+        oast_root = session.start()
+        notes.append(session.note)
+    if ssrf_targets and oast_root:
         sample = ssrf_targets[: ctx.args.oast_max_per_host * 5]
         for turl in sample:
-            token = randstr()
-            oast_url = f"http://{token}.{ctx.args.oast_root}"
+            token = randstr()  # one unique token per request: a callback names exactly one URL and parameter
+            oast_url = f"http://{token}.{oast_root}"
             real_url = turl.replace("FUZZ", oast_url)
             f = http_fetch(real_url, timeout=8)
+            log_oast_token(ctx, token, real_url, turl)
             oast_notes.append(f"{real_url} -> {f.status}")
-        notes.append(f"ssrf-oast:{len(oast_notes)} attempts (check your OAST provider for callbacks)")
+        if session is not None:
+            session.collect(getattr(ctx.args, "oast_wait", 30))
+            res = write_oast_results(ctx, correlate_oast(read_jsonl(ctx.path("oast", "tokens.jsonl")),
+                                                         read_jsonl(session.out)))
+            conf = sum(1 for r in res if r["status"] == "CONFIRMED")
+            notes.append(f"ssrf-oast:{len(oast_notes)} attempts, {conf} CONFIRMED (HTTP callback), "
+                         f"{len(res) - conf} LIKELY (DNS only)")
+        else:
+            notes.append(f"ssrf-oast:{len(oast_notes)} attempts; tokens in oast/tokens.jsonl (match callbacks later "
+                         f"with --collect-oast <interactsh JSON file>)")
     else:
-        notes.append("ssrf-oast:skipped (no OAST_ROOT or no SSRF-style parameters)")
+        notes.append("ssrf-oast:skipped (no --oast-root/--oast or no SSRF-style parameters)")
     write_lines(ctx.path("oast", "ssrf_attempts.txt"), oast_notes)
 
     # --- NoSQLi / traversal (scope-restricted) ---
@@ -2252,6 +2307,139 @@ def _reflection_check(ctx: Ctx, fuzz_urls: list) -> list:
 
     with make_pool(ctx.args.concurrency) as ex:
         return [x for x in with_progress(ex.map(check, targets), len(targets), "reflection url") if x]
+
+
+# ---------------------------------------------------------------------------
+# OAST (out-of-band) correlation. Every SSRF probe carries its own random token, logged to
+# oast/tokens.jsonl. Callbacks come from interactsh-client's JSON output (run by Bugbro with
+# --oast, or by you, then matched with --collect-oast FILE). An HTTP (or any non-DNS)
+# callback naming a token = CONFIRMED; DNS lookups only = LIKELY (resolvers and scanners
+# also look names up). No pip packages: interactsh-client is a separate program.
+# ---------------------------------------------------------------------------
+PUBLIC_OAST_SERVERS = ("oast.pro", "oast.live", "oast.site", "oast.online", "oast.fun", "oast.me",
+                       "interact.sh", "interactsh.com")
+_OAST_DOMAIN_RE = re.compile(r"\b([a-z0-9]{16,}\.(?:[a-z0-9-]+\.)*[a-z]{2,})\b")
+
+
+def read_jsonl(path: Path) -> list:
+    out = []
+    for ln in read_lines(path):
+        try:
+            v = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(v, dict):
+            out.append(v)
+    return out
+
+
+def log_oast_token(ctx: "Ctx", token: str, url: str, fuzz_url: str) -> None:
+    rec = {"token": token, "url": url[:2000], "fuzz_url": fuzz_url[:2000], "param": brain.fuzzed_param(fuzz_url),
+           "step": _CUR_STEP, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    with open(ctx.path("oast", "tokens.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+def correlate_oast(tokens: list, interactions: list) -> list:
+    """[{token, url, param, status CONFIRMED|LIKELY, protocols, remote, first_seen}] for tokens that called back."""
+    hits: dict = {}
+    by_tok = {str(t.get("token", "")).lower(): t for t in tokens if t.get("token")}
+    for it in interactions:
+        blob = (str(it.get("full-id", "")) + " " + str(it.get("unique-id", "")) + " "
+                + str(it.get("raw-request", ""))[:20000]).lower()
+        proto = str(it.get("protocol", "")).lower() or "unknown"
+        for tok, t in by_tok.items():
+            if tok and tok in blob:
+                h = hits.setdefault(tok, {"token": tok, "url": t.get("url"), "param": t.get("param"),
+                                          "protocols": [], "remote": [], "first_seen": it.get("timestamp")})
+                if proto not in h["protocols"]:
+                    h["protocols"].append(proto)
+                ra = str(it.get("remote-address") or "")
+                if ra and ra not in h["remote"]:
+                    h["remote"].append(ra)
+    out = []
+    for h in hits.values():
+        h["status"] = "CONFIRMED" if any(p != "dns" for p in h["protocols"]) else "LIKELY"
+        out.append(h)
+    return sorted(out, key=lambda h: (h["status"] != "CONFIRMED", str(h.get("url"))))
+
+
+def write_oast_results(ctx: "Ctx", results: list) -> list:
+    write_lines(ctx.path("oast", "results.jsonl"), [json.dumps(r) for r in results])
+    write_lines(ctx.path("oast", "confirmed.txt"),
+                [f"[{r['status']}] {r.get('param')}: {r.get('url')} (via {', '.join(r['protocols'])})" for r in results])
+    return results
+
+
+class OastSession:
+    """Runs interactsh-client for one step: gets a payload domain, then collects callbacks."""
+
+    def __init__(self, ctx: "Ctx"):
+        self.ctx = ctx
+        self.server = getattr(ctx.args, "oast_server", None) or os.environ.get("BUGBRO_OAST_SERVER")
+        self.token = getattr(ctx.args, "oast_token", None) or os.environ.get("BUGBRO_OAST_TOKEN")
+        self.out = ctx.path("oast", "interactions.jsonl")
+        self.payload = ctx.path("oast", "payload.txt")
+        self.log = ctx.path("oast", "interactsh-client.log")
+        self.proc: Optional[subprocess.Popen] = None
+        self.note = ""
+
+    def start(self, wait: float = 30.0) -> Optional[str]:
+        if not have("interactsh-client"):
+            self.note = "ssrf-oast:interactsh-client not installed (--oast needs it)"
+            return None
+        public = not self.server or any(self.server.rstrip("/").endswith(d) for d in PUBLIC_OAST_SERVERS)
+        if public:
+            warn("OAST: using a PUBLIC interactsh server. Its operator sees every callback URL, which contains "
+                 "the target's URLs and parameters. For client work run your own interactsh-server and pass "
+                 "--oast-server (or BUGBRO_OAST_SERVER).")
+        cmd = ["interactsh-client", "-json", "-o", str(self.out), "-n", "1", "-ps", "-psf", str(self.payload),
+               "-pi", "5"] + (["-s", self.server] if self.server else []) + (["-t", self.token] if self.token else [])
+        try:
+            logf = open(self.log, "w")
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                                         start_new_session=True)
+        except OSError as e:
+            self.note = f"ssrf-oast:interactsh-client failed to start ({e})"
+            return None
+        _track_proc(self.proc)
+        deadline = time.time() + wait
+        domain = None
+        while time.time() < deadline and domain is None and self.proc.poll() is None and not _cancelled():
+            for src in (self.payload, self.log):
+                m = _OAST_DOMAIN_RE.search(src.read_text(errors="ignore").lower()) if src.exists() else None
+                if m:
+                    domain = m.group(1)
+                    break
+            if domain is None:
+                time.sleep(0.2)
+        if domain is None:
+            self.stop()
+            self.note = "ssrf-oast:interactsh-client gave no payload domain"
+            return None
+        self.note = (f"ssrf-oast:interactsh payload {domain} via "
+                     + ("a PUBLIC server (it sees the target URLs)" if public else f"your server {self.server}"))
+        return domain
+
+    def collect(self, wait: float) -> None:
+        """Cool-down: keep polling for late callbacks, then stop the client."""
+        end = time.time() + max(0.0, float(wait))
+        while time.time() < end and self.proc is not None and self.proc.poll() is None and not _cancelled():
+            time.sleep(min(1.0, max(0.05, end - time.time())))
+        self.stop()
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            kill_proc_tree(self.proc, "interactsh-client")
+        if self.proc is not None:
+            _untrack_proc(self.proc)
+
+
+def collect_oast(ctx: "Ctx", interactions_file: str) -> list:
+    """--collect-oast: match callbacks recorded later (an interactsh-client -json file) with the
+    tokens a run logged. Sends nothing."""
+    return write_oast_results(ctx, correlate_oast(read_jsonl(ctx.path("oast", "tokens.jsonl")),
+                                                  read_jsonl(Path(interactions_file).expanduser())))
 
 
 def step_deep_scanners(ctx: Ctx) -> StepResult:
@@ -2569,7 +2757,10 @@ def brain_tier(ctx: Ctx) -> str:
     """The highest tier the smart follow-ups may use. --brain wins; otherwise deep
     mode allows active rules and quick mode stays light (GET-only)."""
     t = getattr(ctx.args, "brain", None)
-    return t if t else ("light" if ctx.mode == "quick" else "active")
+    t = t if t else ("light" if ctx.mode == "quick" else "active")
+    if t == "active" and ctx.prohibited("smart_active"):
+        t = "light"  # the scope file's hard limit wins over --brain
+    return t
 
 
 def step_brain(ctx: Ctx) -> StepResult:
@@ -2687,6 +2878,9 @@ def step_summary(ctx: Ctx) -> StepResult:
         "takeovers": len(takeovers),
         "out_of_scope_requests_blocked": ctx.out_of_scope_total,
     }
+    oast = read_jsonl(ctx.path("oast", "results.jsonl"))
+    summary["oast_confirmed"] = sum(1 for r in oast if r.get("status") == "CONFIRMED")
+    summary["oast_likely"] = sum(1 for r in oast if r.get("status") == "LIKELY")
     summary["paused_hosts"] = paused_hosts()
     summary["hosts_paused"] = len(summary["paused_hosts"])
     b = _brain_summary(ctx)
@@ -2879,6 +3073,16 @@ def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], 
         if tag not in ALWAYS_RUN and ((ctx.ckpt_dir / f"{tag}.done").exists()
                                       or (ctx.ckpt_dir / f"{tag}.inprogress").exists()):
             log(f"[RESUME] re-running {tag} ({title_}): {why}")
+    if ctx.guard is not None:
+        closed = ctx.guard.window_problem()
+        why_not = (f"outside the engagement window ({closed})" if closed else
+                   "prohibited by the scope file" if tag in ctx.guard.prohibited_tags() else None)
+        if why_not:
+            result = StepResult(title_, "SKIP", 0.0, detail=why_not)
+            ctx.record(result)
+            ctx.results_by_tag[tag] = result
+            emit("step_end", tag=tag, title=title_, status="SKIP", secs=0, detail=why_not)
+            return
     ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
     # A step that re-runs is not "done" until it finishes OK again, and the sentinel tells a
     # later --resume that it was interrupted.
@@ -3312,6 +3516,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-sample-per-host", type=int, default=4)
     p.add_argument("--oast-root", default="", help="your OAST provider's root domain, e.g. abc.oast.pro")
     p.add_argument("--cors-test-origin", default="https://attacker.example")
+    p.add_argument("--oast", action="store_true",
+                   help="run interactsh-client during 10_tierA and match SSRF callbacks to the exact request "
+                        "(HTTP callback = CONFIRMED, DNS only = LIKELY). Uses --oast-server / BUGBRO_OAST_SERVER when "
+                        "set; otherwise a PUBLIC interactsh server, which sees the target URLs")
+    p.add_argument("--oast-server", default=None, help="your own interactsh server URL (recommended for client work)")
+    p.add_argument("--oast-token", default=None, help="auth token for a protected interactsh server")
+    p.add_argument("--oast-wait", type=int, default=30, help="seconds to keep listening for late callbacks (default 30)")
+    p.add_argument("--collect-oast", default=None, metavar="FILE",
+                   help="only match an interactsh-client -json FILE against the tokens of an earlier run in the same "
+                        "folder; sends nothing")
     p.add_argument("--no-katana", action="store_true",
                    help="skip the katana active crawler in the enrichment step (lighter/faster run, smaller "
                         "footprint; loses the JS/crawl-only endpoints only katana finds). Katana runs by "
@@ -3371,7 +3585,18 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
             err(f"{apex} is not covered by the scope file {ctx.guard.source}")
             return 2
         log(f"scope file: {ctx.guard.source} (sha256 {ctx.guard.sha256[:12]})")
+        closed = ctx.guard.window_problem()
+        if closed:
+            err(f"not starting: outside the engagement window in the scope file ({closed})")
+            return 2
     ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "collect_oast", None):
+        res = collect_oast(ctx, args.collect_oast)
+        conf = sum(1 for r in res if r["status"] == "CONFIRMED")
+        ok(f"OAST: {conf} CONFIRMED, {len(res) - conf} LIKELY -> {ctx.path('oast', 'results.jsonl')}")
+        for r in res:
+            log(f"[{r['status']}] {r.get('param')}: {r.get('url')} ({', '.join(r['protocols'])})")
+        return 0
 
     resume = "trust" if getattr(args, "resume_trust", False) else ("check" if args.resume else False)
     if args.fresh:
