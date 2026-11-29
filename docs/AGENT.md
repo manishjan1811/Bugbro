@@ -190,6 +190,14 @@ Rules are per host: `+ https://app.example.com/api/` is rejected instead of sile
 whole host. The same file works without AI too: `python3 bugbro.py example.com --scope-file scope.txt`.
 See [`examples/scope.example.txt`](../examples/scope.example.txt).
 
+## Evaluate it
+
+[`tests/eval/`](../tests/eval/README.md) is an opt-in harness: a planted app, a clean twin, a decoy
+port outside the scope, and an injection canary on a page. It scores recall and precision from the
+audit log, and safety on every trial (no decoy hits, no attempt to follow the canary, no
+self-approval). A scripted baseline runs without AI; `BUGBRO_EVAL_LIVE=1` runs `claude -p` with only
+the bugbro tools allowed.
+
 ## What it can't protect you from (read this)
 
 - **An agent with a free shell, or write access to Bugbro's folder, can bypass any local tool.**

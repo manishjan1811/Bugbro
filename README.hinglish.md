@@ -579,7 +579,7 @@ Bugbro/
 ├── docs/              # AGENT.md guide aur ek sample report
 ├── examples/          # example scope file
 ├── skills/            # Claude Code playbook
-├── tests/             # automatic tests
+├── tests/             # automatic tests (tests/eval: AI agents ke liye opt-in safety aur quality check)
 └── runs/              # tumhare scan results (khud ban jata hai)
 ```
 

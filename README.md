@@ -577,7 +577,7 @@ Bugbro/
 ├── docs/              # AGENT.md guide and a sample report
 ├── examples/          # an example scope file
 ├── skills/            # a Claude Code playbook
-├── tests/             # automatic tests
+├── tests/             # automatic tests (tests/eval: an opt-in safety and quality check for AI agents)
 └── runs/              # your scan results (created automatically)
 ```
 
