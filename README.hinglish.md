@@ -20,6 +20,7 @@
   <a href="#-5-steps-me-shuru-karo">Shuru karo</a> &nbsp;·&nbsp;
   <a href="#-pehla-scan-chalao">Pehla scan</a> &nbsp;·&nbsp;
   <a href="#-results-samjho">Results</a> &nbsp;·&nbsp;
+  <a href="#-smart-follow-ups">Smart checks</a> &nbsp;·&nbsp;
   <a href="#-problems-aur-unka-hal">Problems</a> &nbsp;·&nbsp;
   <a href="#-experts-ke-liye">Experts ke liye</a>
 </p>
@@ -36,7 +37,7 @@
 Bugbro ek **free tool** hai jo website me **common security problems** dhundhta hai.
 
 1. Tum website ka naam likhte ho.
-2. Bugbro 14 checks ek-ek karke chalata hai.
+2. Bugbro 14 checks ek-ek karke chalata hai. Phir ek **smart step** jo mila uske hisaab se extra checks khud chunta hai.
 3. Jo bhi milta hai, wo **tumhare** computer pe save hota hai.
 
 Coding aani zaroori nahi hai. Bas Terminal me kuch lines copy-paste karni hain, phir ek simple web page use karna hai.
@@ -59,6 +60,7 @@ flowchart LR
 | 🔗 | **Links aur inputs** | Wo jagah jahan website tumse input leti hai, jaise `?id=5` |
 | 🔑 | **Leak hui keys** | JavaScript files me galti se chhoot gaye passwords ya keys |
 | 🧪 | **Safe tests** | Common galtiyan, jaise kharab CORS settings aur open redirects |
+| 🧠 | **Smart follow-ups** | Bugbro dekhta hai kya mila, aur agle checks khud chunta hai. AI ki zaroorat nahi ([kaise kaam karta hai](#-smart-follow-ups)) |
 | 🛡️ | **Scope guard** | Bugbro target ke bahar ki website ko **kabhi nahi** chhuta |
 
 ### Sab kuch dikhta hai
@@ -196,7 +198,8 @@ Right side me **What will run** har step aur uske tools dikhata hai. Kata hua (c
 | | ⚡ Quick | 🔬 Deep |
 |---|---|---|
 | **Time** | Lagbhag 5 se 20 minute | 1 ghanta ya zyada |
-| **Steps** | 14 me se 11 steps | Saare 14 steps |
+| **Steps** | 15 me se 12 steps | Saare 15 steps |
+| **Smart step** | Sirf light checks (GET requests) | Light aur active checks |
 | **Extra scanners** | Nahi | Haan: nuclei, dalfox, sqlmap, SecretFinder |
 | **Kiske liye** | Pehla scan, chhoti websites | Poora test, jab time ho |
 
@@ -208,7 +211,7 @@ Right side me **What will run** har step aur uske tools dikhata hai. Kata hua (c
 |---|---|
 | 📁 **Results folder** | Wo folder jahan ye scan save ho raha hai, poore path ke saath. **Copy** se copy karo |
 | ⌨️ **Command Bugbro is running** | Wo exact command jisse ye scan shuru hua |
-| 🟩 **Hari bar** | 14 me se kitne steps ho gaye. Neeche likha hai **abhi** kya chal raha hai aur **agla** kya chalega |
+| 🟩 **Hari bar** | 15 me se kitne steps ho gaye. Neeche likha hai **abhi** kya chal raha hai aur **agla** kya chalega |
 | 📋 **Pipeline** (left) | Har step order me, uske tools ke saath. ✔️ ho gaya, 🔄 chal raha, **Agla**, ya skip |
 | 🖥️ **Live console** (right) | Bilkul terminal jaisa: har tool ki exact command, exit code, kitna time laga, pehle kuch results, aur har saved file (poore path ke saath) |
 | ⏹️ **Stop / Roko** (upar right) | Scan rok deta hai. Ab tak jo mila wo save rehta hai |
@@ -250,6 +253,7 @@ Scan khatam hone pe kuch numbers aur saved files ki list dikhti hai.
 | 🟠 | **Path traversal** | Website shayad wo files dikha rahi hai jo private honi chahiye |
 | 🟠 | **Cache gadbad** | Website ka cache shayad galat content save karne me phansaya ja sakta hai |
 | 🟠 | **Login tokens dikhe** | Responses me mile login tokens (JWT) |
+| 🟠 | **Smart follow-up leads** | Smart step ki leads. Numbers ke neeche **Smart decisions** table batata hai ki har check kyun chala |
 | 🛡️ | **Scope ke bahar roka** | Kitni cheezein Bugbro ne chhune se mana kiya |
 
 🟠 wale numbers page pe tabhi narangi (amber) hote hain jab wo 0 se zyada hon.
@@ -274,10 +278,50 @@ Bugbro/
         ├── cors_findings.txt              ← CORS checks
         ├── nuclei_findings.txt            ← known issues (Deep)
         ├── secret.txt                     ← JavaScript me possible keys (Deep)
+        ├── brain/decisions.md             ← har smart check kyun chala, aur kya mila
+        ├── brain/manual_tests.md          ← haath se test karne ke ideas
         ├── out_of_scope_skipped.txt       ← jo Bugbro ne chhune se mana kiya
         ├── summary.json                   ← page pe dikhne wale numbers
         └── report.json                    ← poori report
 ```
+
+<br>
+
+---
+
+<br>
+
+## 🧠 Smart follow-ups
+
+Zyada-tar recon scripts har baar wahi fixed list chalati hain. Bugbro **dekhta hai ki kya mila, aur agle checks khud chunta hai**.
+Ye simple rules use karta hai, AI nahi. Isliye ye tez hai, free hai, aur har baar same jawab deta hai.
+
+| Jab Bugbro ko ye dikhe... | Ye karta hai | Kitni requests |
+|---|---|---|
+| **WordPress** | Public user list, `xmlrpc.php`, `readme.html` aur public `debug.log` check karta hai | Har website pe max 4 GET |
+| **GraphQL link** | Check karta hai ki koi bhi poora API map download kar sakta hai ya nahi (*introspection*). Agar step 10 ne pehle hi check kiya ho, to wahi jawab use karta hai | 1 POST (sirf Deep scan) |
+| **Login token (JWT)** | Tumhare computer pe hi padhta hai: signature nahi, kamzor secret, expiry date nahi, andar private data | Koi nahi |
+| **Cloud bucket ka naam** (Amazon S3, Google, Azure) | Agar bucket ka address **tumhare scope me** hai, to check karta hai ki bucket delete to nahi hua (koi aur use le sakta hai). Warna sirf tumhare liye note likhta hai | 1 GET, ya koi nahi |
+| **Login page** | Login ko haath se test karne ki checklist jodta hai | Koi nahi |
+| **Spring Boot** | Check karta hai ki `/actuator` pages sabke liye khule to nahi | Har website pe max 3 GET |
+
+Ek check se doosra check nikal sakta hai. Jaise: WordPress mila → WordPress checks → uska login page → login checklist.
+
+### Design se hi safe
+
+- Har extra request Bugbro ke baaki hisson jaise hi **scope guard** se hoke jaati hai. Rule sirf usi website se baat kar sakta hai jahan uska clue mila.
+- Amazon, Google ya Azure ke bucket names **tumhara target nahi** hain. Bugbro unhe kabhi contact nahi karta, jab tak tumhari scope file me wo likhe na hon.
+- Total 150 extra requests ki limit hai (`--brain-budget` se badlo), aur tumhari speed limit (`--rate-limit`) bhi lagti hai.
+- `--brain` sabse upar ka level set karta hai: `notes` (koi request nahi), `light` (sirf GET, Quick scan ka default), `active` (POST bhi, Deep scan ka default), ya `off`.
+
+### Decisions kahan dikhenge
+
+- **Web page:** live console har decision usi waqt dikhata hai. Scan khatam hone pe **Smart decisions** table batata hai ki Bugbro ne kya dekha, kahan dekha, kaunsa check chuna, aur kya mila.
+- **Terminal:** aakhri summary me smart decisions ki list aati hai.
+- **Files:** `brain/decisions.md` me har decision hai. `brain/manual_tests.md` me haath se test karne ke ideas hain.
+
+> [!WARNING]
+> Smart follow-up ke results **leads** hain, bilkul narangi (amber) numbers ki tarah. Report karne se pehle har ek ko haath se confirm karo.
 
 <br>
 
@@ -386,6 +430,8 @@ python3 bugbro.py example.com --scope-file scope.txt    # program ka exact scope
 | `--scope-file scope.txt` | Program ka exact scope follow karo (neeche dekho) |
 | `--rate-limit N` | Dheere chalo: lagbhag N requests per second, jo tools support karte hain unke liye |
 | `--only 02_subdomains,03_liveness` | Sirf kuch steps chalao |
+| `--brain off\|notes\|light\|active` | Smart step ka sabse upar ka level (default: Deep me `active`, Quick me `light`) |
+| `--brain-budget N` | Smart step zyada se zyada kitni extra requests bheje (default: 150) |
 | `--json` | Sirf aakhri report JSON me print karo |
 | `--events` | Har step, command, saved file aur request ki ek JSON line print karo (web page yahi use karta hai) |
 
@@ -420,6 +466,7 @@ Example: [`examples/scope.example.txt`](examples/scope.example.txt). Web page pe
 - AI sirf wahi chhu sakta hai jo tumhari scope file allow karti hai. Ye code check karta hai, AI ke bharose nahi.
 - Risky kaam, jaise port scan ya forms bhejna, pehle **tumhari** approval maangte hain.
 - AI ka har kaam ek log me likha jata hai. Us log se program ya client ke liye report bana sakte ho.
+- AI smart step bhi chala sakta hai: `smart` (light checks) ya `smart_active` (tumhari approval chahiye). Ye tumhare approve kiye level se upar kabhi nahi jata, aur har smart decision log me jata hai.
 
 ```bash
 python3 bugbro_agent.py init scope.txt     # 1. scope file banao, phir use edit karo
@@ -433,6 +480,24 @@ claude mcp add bugbro -- python3 "$PWD/bugbro_agent.py" serve --scope "$PWD/scop
 </details>
 
 <details>
+<summary><b>Apna smart rule jodo</b></summary>
+<br>
+
+Smart rules [`bugbro_brain.py`](bugbro_brain.py) me `RULES` list me hain. Har rule batata hai:
+
+| Hissa | Matlab |
+|---|---|
+| `watches` | Kaunsa clue ise shuru karta hai, jaise `tech:wordpress` ya `jwt` |
+| `tier` | `notes` (koi request nahi), `light` (sirf GET) ya `active` (POST bhi) |
+| `max_requests`, `max_targets` | Kitna bhej sakta hai, har website pe aur total |
+| `why` | Ek line jo summary me decision samjhati hai |
+| `check` | Ek chhota function. Ise ek `probe` milta hai, request bhejne ka yahi ek raasta hai |
+
+`probe` scope ke bahar ki cheez, koi dusri website, aur rule ke tier ya limit se upar ki har cheez mana kar deta hai. Apne rule ka test `tests/test_brain.py` me jodo. Agar kisi rule ka test nahi hai to ek test fail ho jata hai.
+
+</details>
+
+<details>
 <summary><b>Folder layout aur tests</b></summary>
 <br>
 
@@ -441,6 +506,7 @@ Bugbro/
 ├── serve.py           # web page (yahan se shuru karo)
 ├── ui/index.html      # web page ka design
 ├── bugbro.py          # scanner
+├── bugbro_brain.py    # smart step ke rules (AI nahi)
 ├── scope_guard.py     # check karta hai kya scope me hai
 ├── bugbro_agent.py    # Bugbro Agent, AI assistants ke liye
 ├── docs/              # AGENT.md guide aur ek sample report
@@ -455,6 +521,8 @@ Tests chalao:
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+GitHub har push aur pull request pe yahi tests Python 3.9 aur sabse naye Python pe chalata hai. Upar ka **Tests** badge result dikhata hai.
 
 </details>
 

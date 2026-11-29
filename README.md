@@ -20,6 +20,7 @@
   <a href="#-start-in-5-steps">Start</a> &nbsp;·&nbsp;
   <a href="#-run-your-first-scan">First scan</a> &nbsp;·&nbsp;
   <a href="#-understand-your-results">Results</a> &nbsp;·&nbsp;
+  <a href="#-smart-follow-ups">Smart checks</a> &nbsp;·&nbsp;
   <a href="#-problems-and-fixes">Problems</a> &nbsp;·&nbsp;
   <a href="#-for-experts">For experts</a>
 </p>
@@ -36,7 +37,7 @@
 Bugbro is a **free tool** that checks a website for **common security problems**.
 
 1. You type a website name.
-2. Bugbro runs 14 checks, one by one.
+2. Bugbro runs 14 checks, one by one. Then a **smart step** picks extra checks based on what it found.
 3. Everything it finds is saved on **your** computer.
 
 You don't need to know coding. You only copy a few lines into the Terminal, and then you use a simple web page.
@@ -59,6 +60,7 @@ flowchart LR
 | 🔗 | **Links and inputs** | Places where the website reads your input, like `?id=5` |
 | 🔑 | **Leaked keys** | Passwords or keys left by mistake inside JavaScript files |
 | 🧪 | **Safe tests** | Common mistakes, like bad CORS settings and open redirects |
+| 🧠 | **Smart follow-ups** | Bugbro looks at what it found and picks the next checks by itself. No AI needed ([how it works](#-smart-follow-ups)) |
 | 🛡️ | **Scope guard** | Bugbro **never** touches websites outside your target |
 
 ### You can see everything
@@ -193,7 +195,8 @@ On the right side, **What will run** shows every step and its tools. A crossed-o
 | | ⚡ Quick | 🔬 Deep |
 |---|---|---|
 | **Time** | About 5 to 20 minutes | 1 hour or more |
-| **Steps** | 11 of the 14 steps | All 14 steps |
+| **Steps** | 12 of the 15 steps | All 15 steps |
+| **Smart step** | Light checks only (GET requests) | Light and active checks |
 | **Extra scanners** | No | Yes: nuclei, dalfox, sqlmap, SecretFinder |
 | **Good for** | Your first scan, small websites | A full test, when you have time |
 
@@ -205,7 +208,7 @@ On the right side, **What will run** shows every step and its tools. A crossed-o
 |---|---|
 | 📁 **Results folder** | The full path of the folder where this scan is saved. Click **Copy** to copy it |
 | ⌨️ **Command Bugbro is running** | The exact command line that started this scan |
-| 🟩 **Green bar** | How many of the 14 steps are done. Below it: what runs **now** and what runs **next** |
+| 🟩 **Green bar** | How many of the 15 steps are done. Below it: what runs **now** and what runs **next** |
 | 📋 **Pipeline** (left) | Every step in order, with its tools. ✔️ done, 🔄 running, **Next**, or skipped |
 | 🖥️ **Live console** (right) | Like a terminal: each tool's exact command, its exit code, the time it took, the first results, and every file it saved (with the full path) |
 | ⏹️ **Stop** (top right) | Stops the scan. Everything found so far is kept |
@@ -248,6 +251,7 @@ When the scan ends, you see some numbers and a list of saved files.
 | 🟠 | **Path traversal** | The website might show files it should keep private |
 | 🟠 | **Cache oddities** | The website's cache might be tricked into saving bad content |
 | 🟠 | **Login tokens seen** | Login tokens (JWTs) found in responses |
+| 🟠 | **Smart follow-up leads** | Leads from the smart step. The **Smart decisions** table below the numbers says why each check ran |
 | 🛡️ | **Kept out of scope** | How many things Bugbro refused to touch |
 
 🟠 numbers turn amber on the page only when they are more than 0.
@@ -272,10 +276,50 @@ Bugbro/
         ├── cors_findings.txt              ← CORS checks
         ├── nuclei_findings.txt            ← known-issue matches (Deep)
         ├── secret.txt                     ← possible keys in JavaScript (Deep)
+        ├── brain/decisions.md             ← why each smart check ran, and what it found
+        ├── brain/manual_tests.md          ← ideas to test by hand
         ├── out_of_scope_skipped.txt       ← things Bugbro refused to touch
         ├── summary.json                   ← the numbers you see on the page
         └── report.json                    ← the full report
 ```
+
+<br>
+
+---
+
+<br>
+
+## 🧠 Smart follow-ups
+
+Most recon scripts run the same fixed list every time. Bugbro also **looks at what it found and picks the next checks by itself**.
+It uses simple rules, not AI. So it is fast, free, and gives the same answer every time.
+
+| When Bugbro sees... | It does this | Requests it sends |
+|---|---|---|
+| **WordPress** | Checks for a public user list, `xmlrpc.php`, `readme.html` and a public `debug.log` | Up to 4 GET per website |
+| **A GraphQL link** | Checks if anyone can download the full API map (*introspection*). If step 10 already checked it, Bugbro reuses that answer | 1 POST (Deep scan only) |
+| **A login token (JWT)** | Reads it on your computer: no signature, weak secret, no expiry date, private data inside | None |
+| **A cloud bucket name** (Amazon S3, Google, Azure) | If the bucket's address is **in your scope**, checks if the bucket was deleted (someone could take it). If not, it only writes a note for you | 1 GET, or none |
+| **A login page** | Adds a checklist for testing the login by hand | None |
+| **Spring Boot** | Checks if its `/actuator` pages are open to everyone | Up to 3 GET per website |
+
+One check can lead to another. Example: WordPress found → WordPress checks → its login page → login checklist.
+
+### Safe by design
+
+- Every extra request goes through the same **scope guard** as the rest of Bugbro. A rule can only talk to the website where its clue was found.
+- Bucket names on Amazon, Google or Azure are **not your target**. Bugbro never contacts them, unless your scope file lists them.
+- There is a total limit of 150 extra requests (change it with `--brain-budget`), and your speed limit (`--rate-limit`) still applies.
+- `--brain` sets the highest level: `notes` (no requests at all), `light` (GET only, the Quick scan default), `active` (may also POST, the Deep scan default), or `off`.
+
+### Where to see the decisions
+
+- **Web page:** the live console shows each decision as it happens. When the scan ends, the **Smart decisions** table shows what Bugbro saw, where it saw it, which check it picked, and what it found.
+- **Terminal:** the summary at the end lists the smart decisions.
+- **Files:** `brain/decisions.md` has every decision. `brain/manual_tests.md` has ideas to test by hand.
+
+> [!WARNING]
+> Smart follow-up results are **leads**, just like the amber numbers. Confirm each one by hand before you report it.
 
 <br>
 
@@ -384,6 +428,8 @@ python3 bugbro.py example.com --scope-file scope.txt    # follow a program's exa
 | `--scope-file scope.txt` | Follow a program's exact scope (see below) |
 | `--rate-limit N` | Go slower: about N requests per second, for tools that support it |
 | `--only 02_subdomains,03_liveness` | Run only some steps |
+| `--brain off\|notes\|light\|active` | Highest level for the smart step (default: `active` in Deep, `light` in Quick) |
+| `--brain-budget N` | Most extra requests the smart step may send (default: 150) |
 | `--json` | Print only the final report, as JSON |
 | `--events` | Print one JSON line for each step, command, saved file and request (the web page uses this) |
 
@@ -418,6 +464,7 @@ See [`examples/scope.example.txt`](examples/scope.example.txt). On the web page,
 - The AI can only touch what your scope file allows. Code checks this. It does not depend on the AI behaving well.
 - Risky actions, like port scans or sending forms, need **your** approval first.
 - Everything the AI does is written to a log. You can turn the log into a report for the program or your client.
+- The AI can also run the smart step: `smart` (light checks) or `smart_active` (needs your approval). It never goes above the level you approved, and every smart decision goes into the log.
 
 ```bash
 python3 bugbro_agent.py init scope.txt     # 1. create a scope file, then edit it
@@ -431,6 +478,24 @@ claude mcp add bugbro -- python3 "$PWD/bugbro_agent.py" serve --scope "$PWD/scop
 </details>
 
 <details>
+<summary><b>Add your own smart rule</b></summary>
+<br>
+
+Smart rules live in [`bugbro_brain.py`](bugbro_brain.py), in the `RULES` list. Each rule says:
+
+| Part | Meaning |
+|---|---|
+| `watches` | Which clue starts it, like `tech:wordpress` or `jwt` |
+| `tier` | `notes` (no requests), `light` (GET only) or `active` (may POST) |
+| `max_requests`, `max_targets` | How much it may send, per website and in total |
+| `why` | One line that explains the decision in the summary |
+| `check` | A small function. It gets a `probe`, the only way it can send a request |
+
+The `probe` refuses anything outside the scope, any other website, and anything above the rule's tier or limits. Add a test for your rule in `tests/test_brain.py`. A test fails if a rule has no test.
+
+</details>
+
+<details>
 <summary><b>Folder layout and tests</b></summary>
 <br>
 
@@ -439,6 +504,7 @@ Bugbro/
 ├── serve.py           # the web page (start here)
 ├── ui/index.html      # the web page design
 ├── bugbro.py          # the scanner
+├── bugbro_brain.py    # the smart step's rules (no AI)
 ├── scope_guard.py     # checks what is in scope
 ├── bugbro_agent.py    # Bugbro Agent, for AI assistants
 ├── docs/              # AGENT.md guide and a sample report
@@ -453,6 +519,8 @@ Run the tests:
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+GitHub runs the same tests on every push and pull request, on Python 3.9 and the newest Python. The **Tests** badge at the top shows the result.
 
 </details>
 

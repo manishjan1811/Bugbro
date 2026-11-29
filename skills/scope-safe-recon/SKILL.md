@@ -41,11 +41,13 @@ Work from least to most intrusive. Stop and summarise whenever you have somethin
    - `http_request` with GET for specific pages: `robots.txt`, `/.well-known/security.txt`, API docs
      paths seen in the historical URLs, JS files.
 4. **Pipeline steps if useful.** `run_bugbro` with light steps (`liveness`, `enrich`, `regex`,
-   `secretfinder`) runs in the background. Poll `job_status` every 30 to 60 seconds and read outputs
+   `secretfinder`, `smart`) runs in the background. `smart` reads earlier output and picks follow-up
+   checks by rule (WordPress, GraphQL, JWT, buckets, login pages, Spring actuator); read
+   `brain/decisions.md` for the why. Poll `job_status` every 30 to 60 seconds and read outputs
    with `read_job_file`.
 5. **Active work only with a reason.** In headless runs (`claude -p`) approval dialogs can't be shown,
    so active actions come back `denied`; say so in the report instead of retrying.
-   Port scans, `crawl`, `active_checks`, `takeover`, `dirs`, `params`, `deep`
+   Port scans, `crawl`, `active_checks`, `takeover`, `dirs`, `params`, `deep`, `smart_active`
    and any POST/PUT/PATCH/DELETE need approval. Ask for one action at a time and say why it's worth it
    ("3 hosts run an old Jenkins; a takeover/nuclei pass would confirm exposure").
 

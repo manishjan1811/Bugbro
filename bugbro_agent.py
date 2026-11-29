@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, urljoin, urlsplit
 
+import bugbro_brain
 from scope_guard import SCOPE_TEMPLATE, ScopeError, ScopeGuard, host_of_target, normalize_host, parse_url
 
 try:
@@ -110,6 +111,11 @@ STEPS = {
     "deep": ("11_deep", "active"),
     "secretfinder": ("12_secretfinder", "light"),
     "takeover": ("13_takeover", "active"),
+    # Smart follow-ups (bugbro_brain.py rules). The job gets --brain set to the tier
+    # approved here, so the brain can never go above it: "smart" runs only notes and
+    # GET-only rules, "smart_active" also the ones that POST (GraphQL introspection).
+    "smart": ("13b_brain", "light"),
+    "smart_active": ("13b_brain", "active"),
 }
 TIER_RANK = {"passive": 0, "light": 1, "active": 2}
 # 04_visual is not offered: it drives a headless browser, which loads third-party
@@ -959,8 +965,14 @@ class Agent:
         action = {"domain": domain, "steps": steps, "mode": mode}
         tiers = {s: STEPS[s][1] for s in steps}
         nice = ", ".join(f"{s} ({tiers[s]})" for s in steps)
+        brain_tier = "active" if "smart_active" in steps else "light" if "smart" in steps else "off"
+        brain_budget = max(1, min(bugbro_brain.DEFAULT_BUDGET, int(self.guard.settings["budget"])))
+        details = ""
+        if brain_tier != "off":
+            details = (f"Smart follow-ups may pick these checks (at most {brain_budget} requests in total, "
+                       f"in-scope hosts only):\n  " + "\n  ".join(bugbro_brain.describe_rules(brain_tier)))
         stop = self.gate("run_bugbro", tier, action, f"Bugbro pipeline on {domain}: {nice}", [domain],
-                         args.get("approval_id"))
+                         args.get("approval_id"), details=details)
         if stop:
             return stop
         # The agent may have file access. If the scope file changed after the
@@ -976,8 +988,8 @@ class Agent:
             return {"status": "blocked", "reason": "The scope file changed on disk after the server started. "
                                                    "A human must restart the MCP server to load a new scope."}
         if _code_hashes() != self._code_hashes:
-            self.audit.write("blocked", tool="run_bugbro", reason="bugbro.py or scope_guard.py changed since server start")
-            return {"status": "blocked", "reason": "bugbro.py or scope_guard.py changed on disk after the server "
+            self.audit.write("blocked", tool="run_bugbro", reason="bugbro.py, bugbro_brain.py or scope_guard.py changed since server start")
+            return {"status": "blocked", "reason": "bugbro.py, bugbro_brain.py or scope_guard.py changed on disk after the server "
                                                    "started. A human must review the change and restart the server."}
         running = [j for j, pr in self._procs.items() if pr.poll() is None]
         if len(running) >= MAX_RUNNING_JOBS:
@@ -996,7 +1008,8 @@ class Agent:
                "--workdir", str(work), "--concurrency", str(max(1, min(10, int(rate)))),
                "--httpx-threads", str(max(5, min(50, int(rate * 5)))),
                "--naabu-concurrency", str(max(5, min(50, int(rate * 5)))),
-               "--rate-limit", str(max(1, int(rate)))]
+               "--rate-limit", str(max(1, int(rate))),
+               "--brain", brain_tier, "--brain-budget", str(brain_budget)]
         if "crawl" not in steps:
             cmd.append("--no-katana")
         logf = open(jdir / "run.log", "w", encoding="utf-8")
@@ -1024,9 +1037,39 @@ class Agent:
             oos = work / "out_of_scope_skipped.txt"
             self.audit.write("job_finished", job_id=jid, rc=rc,
                              out_of_scope_skipped=sum(1 for _ in open(oos)) if oos.exists() else 0)
+            self._audit_brain(jid, brain_tier, work)
         threading.Thread(target=watch, daemon=True).start()
         return {"job_id": jid, "status": "running", "steps": tiers,
                 "next": "Poll job_status every 30-60 seconds. Recon steps can take several minutes."}
+
+    def _audit_brain(self, jid: str, tier: str, work: Path) -> None:
+        """Copy the smart follow-ups' decisions (which rule ran on what, how many
+        requests) from the job's output into the hash-chained audit log."""
+        path = work / "brain" / "decisions.jsonl"
+        if tier == "off" or not path.exists():
+            return
+        rows: List[dict] = []
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for ln in islice(fh, 2000):
+                    try:
+                        d = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if isinstance(d, dict):
+                        rows.append(d)
+        except OSError:
+            return
+        def sent(r: dict) -> int:  # requests really sent; refused attempts don't count
+            reqs = r.get("requests")
+            return sum(1 for x in reqs if not str(x).startswith("REFUSED")) if isinstance(reqs, list) else 0
+
+        n_req = sum(sent(r) for r in rows)
+        items = [{"rule": clean_text(str(r.get("rule", "?")), 40), "action": clean_text(str(r.get("action", "?")), 30),
+                  "target": redact_url(clean_text(str(r.get("target", "")), 300)), "requests": sent(r)}
+                 for r in rows[:50]]
+        self.audit.write("brain_decisions", job_id=jid, tier=tier, decisions=len(rows), requests=n_req,
+                         items=items, more=max(0, len(rows) - 50))
 
     def _job(self, jid: str) -> Tuple[Path, dict]:
         if not re.match(r"^[a-f0-9]{10}$", str(jid)):
@@ -1229,7 +1272,7 @@ def _audit_args(args: dict) -> dict:
 
 def _code_hashes() -> Dict[str, Optional[str]]:
     out: Dict[str, Optional[str]] = {}
-    for f in (BUGBRO, HERE / "scope_guard.py"):
+    for f in (BUGBRO, HERE / "scope_guard.py", HERE / "bugbro_brain.py"):
         try:
             out[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
         except OSError:

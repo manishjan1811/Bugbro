@@ -177,7 +177,7 @@ class ServeHTTP(unittest.TestCase):
         self.assertEqual(j["summary"]["subdomains_alive"], 2)
         self.assertIn("Alive probing", "\n".join(j["human"]))
         self.assertEqual(j["human_total"], 5)
-        self.assertEqual(len(j["plan"]), 14)  # old log without events: full step list
+        self.assertEqual(len(j["plan"]), 15)  # old log without events: full step list
         self.assertTrue(Path(j["folder"]).is_absolute())
         # asking again from the end returns no repeated lines
         _, _, data = self.req("GET", f"/api/status?id={self.rid}&hl=5", headers={"X-Bugbro-Token": self.token})
@@ -212,7 +212,7 @@ class ServeHTTP(unittest.TestCase):
     def test_steps_list_tools(self):
         _, _, data = self.req("GET", "/api/steps", headers={"X-Bugbro-Token": self.token})
         steps = json.loads(data)["steps"]
-        self.assertEqual(len(steps), 14)
+        self.assertEqual(len(steps), 15)
         self.assertIn("httpx", next(s for s in steps if s["tag"] == "03_liveness")["tools"])
 
     def test_file_access_is_confined(self):

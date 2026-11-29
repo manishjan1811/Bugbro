@@ -59,6 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+import bugbro_brain as brain
 from scope_guard import ScopeError, ScopeGuard
 from scope_guard import parse_url as _strict_parse_url
 
@@ -2075,6 +2076,67 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
     return StepResult("nuclei-takeover", status, time.time() - t0, detail="; ".join(notes))
 
 
+def brain_tier(ctx: Ctx) -> str:
+    """The highest tier the smart follow-ups may use. --brain wins; otherwise deep
+    mode allows active rules and quick mode stays light (GET-only)."""
+    t = getattr(ctx.args, "brain", None)
+    return t if t else ("light" if ctx.mode == "quick" else "active")
+
+
+def step_brain(ctx: Ctx) -> StepResult:
+    """Smart follow-ups: bugbro_brain reads what the earlier steps wrote, turns it
+    into signals (WordPress seen, GraphQL endpoint, JWT, bucket name, login page,
+    ...) and picks extra checks with its rules. A rule can only reach the network
+    through the fetch below: http_fetch with scope_check=ctx.traffic_ok (and, with
+    --scope-file, the pinned guard), no redirects, within --brain-budget and
+    --rate-limit, and never above the --brain tier."""
+    t0 = time.time()
+    tier = brain_tier(ctx)
+    if tier == "off":
+        return StepResult("smart-followups", "SKIP", time.time() - t0, detail="--brain off")
+    signals = brain.collect_signals(ctx.workdir, ctx.in_scope)
+
+    def fetch(method, url, headers, data):
+        f = http_fetch(url, method=method, headers=headers, data=data, timeout=10, allow_redirects=False,
+                       max_body=1_000_000, scope_check=ctx.traffic_ok)
+        return brain.Response(f.status, {str(k).lower(): v for k, v in (f.headers or {}).items()},
+                              f.body or b"", f.error)
+
+    def on_decision(d) -> None:
+        emit("decision", **d.event())
+        if not EVENTS:
+            log(f"brain: {d.line()}")
+
+    def on_blocked(url: str, why: str) -> None:
+        ctx.record_oos([f"brain: {url} ({why})"])
+
+    engine = brain.Brain(brain.RULES, max_tier=tier, fetch=fetch, scope_ok=ctx.traffic_ok,
+                         budget=ctx.args.brain_budget, rate=ctx.args.rate_limit,
+                         facts=brain.Facts(ctx.workdir), on_decision=on_decision, on_blocked=on_blocked,
+                         should_stop=_cancelled)
+    engine.run(signals)
+    for path, n in brain.write_report(ctx.path("brain", "summary.json").parent, engine):
+        _file_event(path, "write", n)
+    s = engine.summary()
+    detail = (f"tier {tier}: {s['signals']} signals, {s['checks_run']} checks run, {s['reused']} reused, "
+              f"{s['requests']}/{s['budget']} requests, {s['findings']} findings")
+    if s["skipped_tier"]:
+        detail += f", {s['skipped_tier']} need a higher --brain tier"
+    if s["skipped_budget"]:
+        detail += f", {s['skipped_budget']} skipped (budget used up)"
+    return StepResult("smart-followups", "OK", time.time() - t0, count=s["findings"], detail=detail)
+
+
+def _brain_summary(ctx: Ctx) -> Optional[dict]:
+    p = ctx.path("brain", "summary.json")
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text())
+    except ValueError:
+        return None
+
+
 def step_summary(ctx: Ctx) -> StepResult:
     t0 = time.time()
     takeovers = read_lines(ctx.path("takeovers.txt"))
@@ -2106,6 +2168,11 @@ def step_summary(ctx: Ctx) -> StepResult:
         "takeovers": len(takeovers),
         "out_of_scope_requests_blocked": ctx.out_of_scope_total,
     }
+    b = _brain_summary(ctx)
+    if b is not None:
+        summary["smart_findings"] = b.get("findings", 0)
+        summary["smart_checks"] = b.get("checks_run", 0) + b.get("reused", 0)
+        summary["brain"] = b
     ctx.path("summary.json").write_text(json.dumps(summary, indent=2))
     _file_event(ctx.path("summary.json"), "write", len(summary) + 2)
     emit("summary", **summary)
@@ -2128,6 +2195,7 @@ STEP_TOOLS: dict = {
     "11_deep": ["uro", "kxss", "dalfox", "corsy", "sqlmap"],
     "12_secretfinder": ["secretfinder"],
     "13_takeover": ["nuclei", "subjack"],
+    "13b_brain": ["bugbro"],
     "14_summary": [],
 }
 
@@ -2145,6 +2213,7 @@ STEPS: list[tuple[str, str, Callable[[Ctx], StepResult]]] = [
     ("11_deep", "Deep scanners (dalfox/corsy/sqlmap/...)", step_deep_scanners),
     ("12_secretfinder", "SecretFinder pass", step_secretfinder),
     ("13_takeover", "Nuclei + subjack", step_nuclei_takeover),
+    ("13b_brain", "Smart follow-ups (rule brain)", step_brain),
     ("14_summary", "Chain hints & summary", step_summary),
 ]
 
@@ -2240,11 +2309,43 @@ def print_summary(ctx: Ctx) -> None:
         if r.out_of_scope_dropped:
             line += f"  {C.CYAN}scope-blocked={r.out_of_scope_dropped}{C.RESET}"
         print(line)
+    print_brain_decisions(ctx)
     print(f"{C.BOLD}{'-' * 70}{C.RESET}")
     print(f"  Total out-of-scope requests blocked: {C.CYAN}{ctx.out_of_scope_total}{C.RESET}")
     bad = sum(1 for r in ctx.results if r.status in BAD_STATES)
     print(f"  Steps failed/timed-out: {C.RED if bad else C.GREEN}{bad}{C.RESET} / {len(ctx.results)}")
     print(f"  Full JSON report: {ctx.path('report.json')}")
+
+
+def print_brain_decisions(ctx: Ctx, limit: int = 12) -> None:
+    """The 'why' behind the smart follow-ups: what was seen, where, which rule ran
+    and what it found (from brain/decisions.jsonl, so it also works after --resume)."""
+    p = ctx.path("brain", "decisions.jsonl")
+    if not p.exists():
+        return
+    rows = []
+    for ln in read_lines(p):
+        try:
+            rows.append(json.loads(ln))
+        except ValueError:
+            pass
+    if not rows:
+        return
+    rank = {s: i for i, s in enumerate(brain.SEVERITIES)}
+    acted = sorted((r for r in rows if r.get("action") in ("ran", "reused")),
+                   key=lambda r: -rank.get(r.get("severity"), 0))
+    other = [r for r in rows if r.get("action") not in ("ran", "reused")]
+    print(f"{C.BOLD}{'-' * 70}{C.RESET}")
+    print(f"  {C.BOLD}Smart decisions{C.RESET} ({len(rows)}; full list: {p.parent / 'decisions.md'})")
+    sev_color = {"high": C.RED, "medium": C.YELLOW, "low": C.YELLOW, "info": C.DIM}
+    for r in (acted + other)[:limit]:
+        res = (r.get("results") or [""])[0]
+        sev = r.get("severity", "info") if r.get("action") in ("ran", "reused") else "-"
+        what = r.get("action", "?") if r.get("action") != "ran" else "ran"
+        print(f"  {sev_color.get(sev, C.DIM)}{sev:<7}{C.RESET} {r.get('signal', '?')} {str(r.get('seen', ''))[:60]}"
+              f" -> {r.get('rule', '?')} [{what}] {res[:110]}")
+    if len(rows) > limit:
+        print(f"  {C.DIM}... {len(rows) - limit} more in {p.parent / 'decisions.md'}{C.RESET}")
 
 
 def write_json_report(ctx: Ctx) -> None:
@@ -2351,6 +2452,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="katana's OWN crawl budget in seconds (default 180), kept separate from the overall "
                         "enrichment step-timeout so a slow crawl can't starve paramspider/waymore/subjs/getJS/"
                         "linkfinder; capped below the step budget. Partial output is kept if katana hits it.")
+    p.add_argument("--brain", choices=["off", "notes", "light", "active"], default=None,
+                   help="highest tier the smart follow-ups (step 13b_brain) may use: off, notes (no requests), "
+                        "light (GET only) or active (may POST, e.g. GraphQL introspection). Default: active in "
+                        "deep mode, light in quick mode")
+    p.add_argument("--brain-budget", type=_positive_int, default=brain.DEFAULT_BUDGET,
+                   help=f"most requests the smart follow-ups may send in total (default {brain.DEFAULT_BUDGET})")
     p.add_argument("--only", default=None, help="comma-separated step tags to run, e.g. 01_nmap,02_subdomains")
     p.add_argument("--deny", default="",
                    help="comma-separated hosts/suffixes to hard-exclude even though they match the apex domain "
