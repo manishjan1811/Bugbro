@@ -42,8 +42,8 @@ Coding aani zaroori nahi hai. Bas Terminal me kuch lines copy-paste karni hain, 
 
 ```mermaid
 flowchart LR
-    A["⌨️<br/>Tum website likhte ho<br/><b>example.com</b>"] --> B["⚙️<br/>Bugbro 14 checks<br/>ek-ek karke chalata hai"]
-    B --> C["📁<br/>Results tumhare<br/>computer pe save"]
+    A["⌨️<br/>Tum website<br/>likhte ho<br/><b>example.com</b>"] --> B["⚙️<br/>Bugbro<br/>14 checks<br/>chalata hai"]
+    B --> C["📁<br/>Results<br/>tumhare<br/>computer pe"]
     classDef step fill:#e9f8ef,stroke:#2f9e66,stroke-width:1.5px,color:#0b1f14
     class A,B,C step
 ```
