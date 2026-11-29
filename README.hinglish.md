@@ -485,6 +485,20 @@ python3 -m unittest discover -s tests
 
 <br>
 
+## 🔗 Aur free tools
+
+| | Project | Kya karta hai |
+|:-:|---|---|
+| 🧰 | **[Vaptools](https://github.com/manishjan1811/Vaptools)** | Bugbro jo tools use karta hai (kul 49 web-pentest tools) ek command se install karta hai |
+| 🚦 | **[GoLive Check](https://github.com/manishjan1811/golive-check)** | Launch se pehle apni website check karta hai: security headers, leaked files, JavaScript me keys, SEO aur privacy, client ke liye report ke saath |
+| 📚 | **[VAPT_Notes](https://manishjan1811.github.io/vapt-notes/)** | Har bug type simple English me samjhata hai, test steps, Burp examples aur fix ke saath |
+
+<br>
+
+---
+
+<br>
+
 ## 🤝 Imaandaar raho, safe raho
 
 Bugbro wahi report karta hai jo usne sach me dekha. Match ek **lead hai jise haath se check karna hai**, confirmed bug nahi.
