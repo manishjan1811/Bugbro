@@ -483,6 +483,20 @@ python3 -m unittest discover -s tests
 
 <br>
 
+## 🔗 More free tools
+
+| | Project | What it does |
+|:-:|---|---|
+| 🧰 | **[Vaptools](https://github.com/manishjan1811/Vaptools)** | Installs the tools Bugbro uses (49 web-pentest tools in all) with one command |
+| 🚦 | **[GoLive Check](https://github.com/manishjan1811/golive-check)** | Checks your own website before launch: security headers, leaked files, keys in JavaScript, SEO and privacy, with a report for your client |
+| 📚 | **[VAPT_Notes](https://manishjan1811.github.io/vapt-notes/)** | Explains each bug type in simple English, with test steps, Burp examples and fixes |
+
+<br>
+
+---
+
+<br>
+
 ## 🤝 Be honest, be safe
 
 Bugbro only reports what it really saw. A match is a **lead to check by hand**, not a confirmed bug.
