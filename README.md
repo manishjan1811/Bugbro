@@ -1,296 +1,497 @@
-# 🐞 Bugbro
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+  <img alt="Bugbro: find common security problems in websites you are allowed to test" src="assets/banner-light.svg" width="100%">
+</picture>
 
-**Bugbro checks a website for common security problems.**
-You type a website name and press **Start**. Bugbro does the slow work for you, step by step,
-and saves everything on your computer. You don't need to be an expert to use it.
+<p align="center">
+  <img alt="Python 3.9 or newer" src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white">
+  <img alt="Nothing extra to install with pip" src="https://img.shields.io/badge/pip%20install-not%20needed-2f9e66">
+  <img alt="Works on macOS and Linux" src="https://img.shields.io/badge/macOS%20%7C%20Linux-works-555555?logo=apple&logoColor=white">
+  <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-1f6feb">
+</p>
 
-**English** · [Hinglish me padho](README.hinglish.md)
+<p align="center">
+  <b>English</b> &nbsp;·&nbsp; <a href="README.hinglish.md">Hinglish me padho</a>
+</p>
 
-![The Bugbro page in your browser](screenshots/web-ui.png)
+<p align="center">
+  <a href="#-what-is-bugbro">What is it</a> &nbsp;·&nbsp;
+  <a href="#-start-in-5-steps">Start</a> &nbsp;·&nbsp;
+  <a href="#-run-your-first-scan">First scan</a> &nbsp;·&nbsp;
+  <a href="#-understand-your-results">Results</a> &nbsp;·&nbsp;
+  <a href="#-problems-and-fixes">Problems</a> &nbsp;·&nbsp;
+  <a href="#-for-experts">For experts</a>
+</p>
 
-> ⚠️ **Only scan websites that you own, or that you have written permission to test.**
-> For example, a bug bounty program that lists the website as "in scope".
-> Scanning other people's websites without permission is illegal in most countries.
+> [!CAUTION]
+> **Only scan websites that you own, or websites you have written permission to test.**
+> For example, a bug bounty program that says the website is "in scope".
+> Scanning other people's websites without permission is against the law in most countries.
+
+<br>
+
+## 👋 What is Bugbro?
+
+Bugbro is a **free tool** that checks a website for **common security problems**.
+
+1. You type a website name.
+2. Bugbro runs 14 checks, one by one.
+3. Everything it finds is saved on **your** computer.
+
+You don't need to know coding. You only copy a few lines into the Terminal, and then you use a simple web page.
+
+```mermaid
+flowchart LR
+    A["⌨️<br/>You type a website<br/><b>example.com</b>"] --> B["⚙️<br/>Bugbro runs 14 checks<br/>one by one"]
+    B --> C["📁<br/>Results are saved<br/>on your computer"]
+    classDef step fill:#e9f8ef,stroke:#2f9e66,stroke-width:1.5px,color:#0b1f14
+    class A,B,C step
+```
+
+### What Bugbro looks for
+
+| | Check | In simple words |
+|:-:|---|---|
+| 🔎 | **Sub-websites** | Other websites under your website, like `shop.example.com` |
+| 🟢 | **Online check** | Which of them are working right now |
+| 🚪 | **Open ports** | Open "doors" on the server |
+| 🔗 | **Links and inputs** | Places where the website reads your input, like `?id=5` |
+| 🔑 | **Leaked keys** | Passwords or keys left by mistake inside JavaScript files |
+| 🧪 | **Safe tests** | Common mistakes, like bad CORS settings and open redirects |
+| 🛡️ | **Scope guard** | Bugbro **never** touches websites outside your target |
+
+### You can see everything
+
+Bugbro does not hide its work. While it runs, the page shows **every command** it runs, the result of each command, what runs next, and the **full path of every file** it saves.
+
+<br>
 
 ---
 
-## What Bugbro does
+<br>
 
-- 🔎 **Finds sub-websites** (called *subdomains*), like `shop.example.com` or `mail.example.com`
-- 🟢 **Checks which ones are online**
-- 🔗 **Collects links** and the places where a website takes input
-- 🔑 **Looks for leaked keys and passwords** inside JavaScript files
-- 🧪 **Runs safe tests** for common problems (CORS, open redirects, and more)
-- 🧱 **Never touches websites outside your target.** Anything outside is skipped and written down
+## ✅ Before you start
 
-You can use Bugbro in three ways:
+| | You need | How to check |
+|:-:|---|---|
+| 💻 | A **Mac** or **Linux** computer | On Windows, first install [WSL (Ubuntu)](https://learn.microsoft.com/windows/wsl/install) and use Bugbro inside it |
+| 🐍 | **Python 3.9** or newer | Step 2 below shows you how |
+| 📝 | **Permission** to test the website | It is your own website, or a bug bounty program allows it |
+| ⏱️ | About **10 minutes** | Only for the first setup |
 
-| Way | Good for |
-|---|---|
-| 🌐 **Web page** (easiest) | Beginners. Click buttons, watch every command live, read results in simple words. English and Hinglish. |
-| 🖥️ **Command line** | People who like the terminal |
-| 🤖 **With an AI assistant** | Let Claude Code or Cursor do recon for you, safely ([see below](#use-bugbro-with-ai-bugbro-agent)) |
+<br>
 
 ---
 
-## Start here (step by step)
+<br>
 
-### Step 1: Check that you have Python
+## 🚀 Start in 5 steps
 
-Open the **Terminal** app (on Mac: press `Cmd + Space`, type *Terminal*, press Enter). Then type:
+### Step 1 · Open the Terminal
+
+The Terminal is an app where you type commands.
+
+- **Mac:** press <kbd>Cmd</kbd> + <kbd>Space</kbd>, type **Terminal**, then press <kbd>Enter</kbd>
+- **Linux:** press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>T</kbd>
+
+> [!TIP]
+> **How to run a command:** copy it, paste it into the Terminal, then press <kbd>Enter</kbd>.
+> On GitHub, every grey command box has a copy button on its right side.
+
+### Step 2 · Check that you have Python
 
 ```bash
 python3 --version
 ```
 
-If you see **Python 3.9** or a newer number, you are ready. If you get an error, install Python from
-[python.org/downloads](https://www.python.org/downloads/) and try again.
+| You see | What it means |
+|---|---|
+| ✅ `Python 3.9` or a bigger number, like `Python 3.12.4` | You are ready. Go to Step 3 |
+| ❌ `command not found` or an older number | Install Python from [python.org/downloads](https://www.python.org/downloads/). Then close the Terminal, open it again, and repeat this step |
 
-> 💡 Bugbro works on **macOS** and **Linux**. On **Windows**, install
-> [WSL (Ubuntu)](https://learn.microsoft.com/windows/wsl/install) first and use Bugbro inside it.
+### Step 3 · Download Bugbro
 
-### Step 2: Download Bugbro
+Choose **one** way.
 
-**Easy way:** on this GitHub page, click the green **Code** button, then **Download ZIP**.
-Unzip it somewhere you can find it, like your Desktop.
+**Way A · Download a ZIP (easiest, no git needed)**
 
-**Or, if you use git:**
+1. At the top of this page, click the green **`<> Code`** button.
+2. Click **Download ZIP**.
+3. Open the ZIP file. You now have a folder called **`Bugbro-main`**. Move it to your Desktop.
+
+**Way B · With git**
 
 ```bash
-git clone https://github.com/manishjan1811/Bugbro.git bugbro
+git clone https://github.com/manishjan1811/Bugbro.git
 ```
 
-### Step 3: Install the scanning tools (one time)
+### Step 4 · Go into the Bugbro folder
 
-Bugbro uses well-known free tools (like *subfinder*, *httpx* and *nuclei*). Our companion project
-**[Vaptools](https://github.com/manishjan1811/Vaptools)** installs all of them with one command:
+- **If you used Way A (ZIP):** type `cd` and one space. Then drag the **`Bugbro-main`** folder from your Desktop into the Terminal window. Press <kbd>Enter</kbd>.
+- **If you used Way B (git):**
 
-```bash
-git clone https://github.com/manishjan1811/Vaptools.git vaptools
-cd vaptools
-python3 vaptools.py
-```
+  ```bash
+  cd Bugbro
+  ```
 
-> You can skip this for now. Bugbro still runs and simply skips any tool that is missing.
-> The Bugbro page shows how many tools are ready (for example, **Tools ready: 18/24**).
+> [!TIP]
+> When you drag a folder into the Terminal, the Terminal types the full path of that folder for you.
 
-### Step 4: Open the Bugbro page
-
-In Terminal, go into the Bugbro folder and start it:
+### Step 5 · Start Bugbro
 
 ```bash
-cd bugbro
 python3 serve.py
 ```
 
-You will see `Bugbro is ready`. Now open **http://127.0.0.1:8777** in your web browser
-(Chrome, Firefox, Safari or Edge).
+✅ You should see **`Bugbro is ready.`**
 
-> Keep the Terminal window open while you use Bugbro. To stop Bugbro, press `Ctrl + C` in that window.
+Now open this address in your web browser (Chrome, Firefox, Safari or Edge):
+
+<p align="center"><b><a href="http://127.0.0.1:8777">http://127.0.0.1:8777</a></b></p>
+
+> [!IMPORTANT]
+> **Keep this Terminal window open** while you use Bugbro. If you close it, the page stops working.
+> To stop Bugbro, click the Terminal window and press <kbd>Ctrl</kbd> + <kbd>C</kbd>.
 > The page works **only on your own computer**. Nobody else on your network can open it.
 
-### Step 5: Run your first scan
+### Extra step · Install the scanning tools (one time)
 
-1. Type the website name, for example `example.com`. You can paste a full link too; Bugbro cleans it up.
-2. Choose **Quick** (good to start) or **Deep** (more checks, takes longer).
-3. Tick **"I own this website, or I have written permission to test it."**
-4. Press **Start scan**.
+Bugbro uses well-known free tools, like *subfinder*, *httpx* and *nuclei*. Our other project, **[Vaptools](https://github.com/manishjan1811/Vaptools)**, installs all of them for you. Open a **new** Terminal window and run:
 
-While it runs, the page shows you everything, live:
+```bash
+git clone https://github.com/manishjan1811/Vaptools.git
+cd Vaptools
+python3 vaptools.py
+```
 
-- **Pipeline:** every step in order, which tools it uses, what is running now and what comes next
-- **Live console:** the exact command each tool runs (like a terminal), its exit code, how long it took,
-  how many lines it returned, and the first few results
-- **Saved files:** every file Bugbro writes, with its full path. Click it to open, or copy the path
-- **Results folder:** the full path of the folder where this scan is saved, with a **Copy** button
+When it finishes, close all Terminal windows. Then open a new one and start Bugbro again (Steps 4 and 5).
 
-You can press **Stop** at any time. Everything found so far is kept.
+> [!NOTE]
+> You can skip this step. Bugbro still works, and simply skips any tool that is missing.
+> The page shows how many tools are ready, for example **Tools ready 18/24**, and names the missing ones.
+
+<br>
+
+---
+
+<br>
+
+## 🎯 Run your first scan
+
+![The Bugbro page: type a website, choose Quick or Deep, tick the box, start](screenshots/web-ui.png)
+
+1. **Website:** type the website name, for example `example.com`. You can also paste a full link. Bugbro cleans it up.
+2. **Scan depth:** choose **Quick** for your first scan.
+3. **Permission:** tick *"I own this website, or I have written permission to test it"*.
+4. Click **Start scan**.
+
+On the right side, **What will run** shows every step and its tools. A crossed-out tool is not installed, so Bugbro will skip it. Below the form, **Where results are saved** shows the folder for your results.
+
+### Quick or Deep?
+
+| | ⚡ Quick | 🔬 Deep |
+|---|---|---|
+| **Time** | About 5 to 20 minutes | 1 hour or more |
+| **Steps** | 11 of the 14 steps | All 14 steps |
+| **Extra scanners** | No | Yes: nuclei, dalfox, sqlmap, SecretFinder |
+| **Good for** | Your first scan, small websites | A full test, when you have time |
+
+### While the scan runs
 
 ![A scan in progress: pipeline on the left, live console on the right](screenshots/scan-progress.png)
 
-> 🇮🇳 Click **Hinglish** at the bottom left of the page to see everything in Hinglish.
+| Part of the page | What it shows you |
+|---|---|
+| 📁 **Results folder** | The full path of the folder where this scan is saved. Click **Copy** to copy it |
+| ⌨️ **Command Bugbro is running** | The exact command line that started this scan |
+| 🟩 **Green bar** | How many of the 14 steps are done. Below it: what runs **now** and what runs **next** |
+| 📋 **Pipeline** (left) | Every step in order, with its tools. ✔️ done, 🔄 running, **Next**, or skipped |
+| 🖥️ **Live console** (right) | Like a terminal: each tool's exact command, its exit code, the time it took, the first results, and every file it saved (with the full path) |
+| ⏹️ **Stop** (top right) | Stops the scan. Everything found so far is kept |
+
+> [!TIP]
+> - Use the buttons above the console to show only **Commands**, only **Files**, or only **Requests**.
+> - Click **Hinglish** at the bottom left to see the whole page in Hinglish.
+> - An **exit code** of `0` means the command worked.
+
+<br>
 
 ---
 
-## Understanding your results
+<br>
 
-When the scan finishes, you see a few numbers. Here is what they mean:
+## 📊 Understand your results
 
-| You see | What it means | What to do |
-|---|---|---|
-| **Sub-websites found** | Names found under your website | Just information |
-| **Online** | Sub-websites that answered | These are the ones worth testing |
-| **Links with inputs** | Places where the website takes input (like `?id=5`) | Good places to test by hand |
-| **Known-issue matches** | Matches from *nuclei* templates | 🟠 Open the file and check each one |
-| **Risky CORS** | Other websites might read private data | 🟠 Check by hand |
-| **Possible takeovers** | Sub-websites someone might be able to claim | 🟠 Check by hand |
-| **Kept out of scope** | Things Bugbro refused to touch | Nothing. This is Bugbro keeping you safe |
+When the scan ends, you see some numbers and a list of saved files.
 
-**Amber numbers are leads, not proof.** Open the file (click **Open**), check each item yourself,
-and only report what you have confirmed. Below the numbers, **Saved files** lists every file with its
-full path on your computer (everything is inside the `runs/` folder).
+![Results: numbers at the top, saved files with full paths below](screenshots/scan-results.png)
 
-![Results in simple words, with your files](screenshots/scan-results.png)
+### What the colours mean
+
+| Colour | Meaning | What to do |
+|:-:|---|---|
+| ⚪ **White** | Information | Nothing. Just read it |
+| 🟠 **Amber** | A **lead**: something worth checking | Open the file and check each item by hand |
+| 🛡️ **Kept out of scope** | Things Bugbro refused to touch | Nothing. This is Bugbro keeping you safe |
+
+### What each number means
+
+| | Number on the page | In simple words |
+|:-:|---|---|
+| ⚪ | **Sub-websites found** | Names found under your website |
+| ⚪ | **Online** | Sub-websites that answered. These are the ones to test |
+| ⚪ | **Links with inputs** | Links that take input, like `?id=5`. Good places to test by hand |
+| 🟠 | **Known-issue matches** | Matches from *nuclei* templates (Deep scan) |
+| 🟠 | **Risky CORS** | Other websites might be able to read private data |
+| 🟠 | **Possible takeovers** | Sub-websites that someone else might be able to claim |
+| 🟠 | **Path traversal** | The website might show files it should keep private |
+| 🟠 | **Cache oddities** | The website's cache might be tricked into saving bad content |
+| 🟠 | **Login tokens seen** | Login tokens (JWTs) found in responses |
+| 🛡️ | **Kept out of scope** | How many things Bugbro refused to touch |
+
+🟠 numbers turn amber on the page only when they are more than 0.
+
+> [!WARNING]
+> **Amber numbers are leads, not proof.** Bugbro can be wrong.
+> Check every item yourself, and only report what you have confirmed.
+
+### Where are my files?
+
+Every scan gets its own folder inside **`runs/`**. In the page, each file has **Open**, **Download** and **Copy path** buttons.
+
+```text
+Bugbro/
+└── runs/
+    └── example.com_a1b2c3d4e5f6/          ← one folder for each scan
+        ├── subdomains/
+        │   ├── cleaned_subdomains.txt     ← all sub-websites found
+        │   └── subdomains_alive.txt       ← the ones that are online
+        ├── port_scanning/naabu.txt         ← open ports
+        ├── parameter_files/all_parameters.txt  ← links with inputs
+        ├── cors_findings.txt              ← CORS checks
+        ├── nuclei_findings.txt            ← known-issue matches (Deep)
+        ├── secret.txt                     ← possible keys in JavaScript (Deep)
+        ├── out_of_scope_skipped.txt       ← things Bugbro refused to touch
+        ├── summary.json                   ← the numbers you see on the page
+        └── report.json                    ← the full report
+```
+
+<br>
 
 ---
 
-## Common problems
+<br>
+
+## 🆘 Problems and fixes
+
+Click a problem to see the fix.
 
 <details>
-<summary><b>"command not found: python3"</b></summary>
+<summary>❌ <b>"command not found: python3"</b></summary>
+<br>
 
-Python is not installed, or it has a different name. Install it from
-[python.org/downloads](https://www.python.org/downloads/). On some Linux systems, try `python` instead of `python3`.
+Python is not installed. Install it from [python.org/downloads](https://www.python.org/downloads/).
+Then close the Terminal and open it again. On some Linux computers, try `python` instead of `python3`.
+
 </details>
 
 <details>
-<summary><b>The page says "Tools ready: 3/24" (or another low number)</b></summary>
+<summary>❌ <b>"No such file or directory" when you run <code>python3 serve.py</code></b></summary>
+<br>
 
-Most scanning tools are not installed yet. Do [Step 3](#step-3-install-the-scanning-tools-one-time).
-Bugbro still works, but finds less. The **Tools ready** box (bottom left) lists the ones that are missing,
-and the plan on the right crosses them out.
+The Terminal is not inside the Bugbro folder. Do [Step 4](#step-4--go-into-the-bugbro-folder) again, then try once more.
+
 </details>
 
 <details>
-<summary><b>"Address already in use" when starting serve.py</b></summary>
+<summary>❌ <b>"Address already in use"</b></summary>
+<br>
 
-Another program is using port 8777. Use a different port:
+Another program is using the same port (8777). Start Bugbro on a different port:
 
 ```bash
 BUGBRO_UI_PORT=9000 python3 serve.py
 ```
 
 Then open http://127.0.0.1:9000
+
 </details>
 
 <details>
-<summary><b>The scan is taking very long</b></summary>
+<summary>❌ <b>The page says "Can't reach Bugbro", or does not open</b></summary>
+<br>
 
-Deep scans on big websites can take hours. Try **Quick** first. You can press **Stop**; results so far are kept.
-The live console shows which command is running right now, so you can see it is still working.
+The Terminal window that runs Bugbro was closed. Do [Step 4](#step-4--go-into-the-bugbro-folder) and [Step 5](#step-5--start-bugbro) again, then reload the page.
+
 </details>
 
 <details>
-<summary><b>"Can't reach Bugbro"</b></summary>
+<summary>⚠️ <b>"Tools ready 3/24" (or another low number)</b></summary>
+<br>
 
-The Terminal window running `serve.py` was closed. Start it again (Step 4) and reload the page.
+Most scanning tools are not installed yet. Do the [extra step](#extra-step--install-the-scanning-tools-one-time).
+Bugbro still works, but it finds less. The **Tools ready** box (bottom left) lists the missing tools.
+
 </details>
 
 <details>
-<summary><b>A step says "Skipped" or "Took too long"</b></summary>
+<summary>⚠️ <b>A step says "Skipped" or "Time limit"</b></summary>
+<br>
 
-*Skipped* usually means a tool is not installed, or the step isn't needed (for example, in Quick mode).
-*Took too long* means the step hit its time limit; what it found is still saved.
+- **Skipped** usually means a tool is not installed, or the step is not needed (for example, some steps run only in a Deep scan).
+- **Time limit** means the step ran for too long, so Bugbro moved on. Everything it found is still saved.
+
 </details>
+
+<details>
+<summary>🐢 <b>The scan is very slow</b></summary>
+<br>
+
+A Deep scan on a big website can take hours. Try **Quick** first.
+Look at the **Live console**: it shows which command is running right now, so you can see that Bugbro is still working.
+You can press **Stop** at any time. Your results so far are kept.
+
+</details>
+
+<br>
 
 ---
 
-## Use the command line (for advanced users)
+<br>
+
+## 🧑‍💻 For experts
+
+<details>
+<summary><b>Use the command line</b></summary>
+<br>
 
 ```bash
-python3 bugbro.py example.com --mode quick      # quick, light scan
-python3 bugbro.py example.com --mode deep       # full, thorough scan
-python3 bugbro.py targets.txt                   # many websites (one per line)
-python3 bugbro.py example.com --scope-file scope.txt   # use a program's exact scope
+python3 bugbro.py example.com --mode quick              # quick, light scan
+python3 bugbro.py example.com --mode deep               # full scan
+python3 bugbro.py targets.txt                           # many websites, one per line
+python3 bugbro.py example.com --scope-file scope.txt    # follow a program's exact scope
 ```
 
-| Option | Meaning |
-|--------|---------|
+| Option | What it does |
+|---|---|
 | `--mode quick\|deep` | How thorough to be (default: `deep`) |
-| `--workdir PATH` | Where to save output (default: a folder named after the website) |
+| `--workdir PATH` | Where to save the results (default: a folder named after the website) |
 | `--resume` | Continue a scan that stopped |
 | `--no-katana` | Skip the heavy crawler (faster, lighter) |
-| `--limit N` | Process at most N links per step |
+| `--limit N` | Process at most N links in each step |
 | `--deny host1,host2` | Never touch these sub-websites |
-| `--scope-file scope.txt` | Use a program's exact scope (see below) |
-| `--rate-limit N` | Go slower: about N requests per second for the tools that support it |
+| `--scope-file scope.txt` | Follow a program's exact scope (see below) |
+| `--rate-limit N` | Go slower: about N requests per second, for tools that support it |
 | `--only 02_subdomains,03_liveness` | Run only some steps |
-| `--json` | Print the final report as JSON |
+| `--json` | Print only the final report, as JSON |
+| `--events` | Print one JSON line for each step, command, saved file and request (the web page uses this) |
 
-See everything with `python3 bugbro.py --help`.
+See every option with `python3 bugbro.py --help`.
 
-### Program scope files
+</details>
+
+<details>
+<summary><b>Program scope files</b></summary>
+<br>
 
 Bug bounty programs list what you may test (*in scope*) and what you may not (*out of scope*).
-Write that list in a small text file. `+` means allowed, `-` means not allowed:
+Write that list in a small text file. `+` means allowed. `-` means not allowed.
 
 ```text
 + example.com
-+ *.example.com          # all sub-websites of example.com
-- admin.example.com      # never touch this one (or anything under it)
++ *.example.com          # every sub-website of example.com
+- admin.example.com      # never touch this one, or anything under it
 ```
 
-With a scope file, Bugbro also refuses website names that point to private or internal addresses,
-and keeps its crawlers on the right websites. See [`examples/scope.example.txt`](examples/scope.example.txt).
-On the web page, paste the same rules under **Advanced options**.
+With a scope file, Bugbro also refuses website names that point to private or internal addresses, and keeps its crawlers on the right websites.
+See [`examples/scope.example.txt`](examples/scope.example.txt). On the web page, paste the same rules under **Advanced options**.
 
----
+</details>
 
-## Use Bugbro with AI (Bugbro Agent)
+<details>
+<summary><b>Use Bugbro with an AI assistant (Bugbro Agent)</b></summary>
+<br>
 
-**Bugbro Agent** lets an AI assistant like **Claude Code** or **Cursor** do recon for you,
-**without ever going outside your scope**:
+**Bugbro Agent** lets an AI assistant, like **Claude Code** or **Cursor**, do recon for you **without leaving your scope**:
 
-- The AI can only touch what your scope file allows. This is checked by code, not by asking the AI nicely.
-- Anything risky (like port scans or sending forms) needs **your** approval first.
-- Everything the AI does is written to a log you can check later, and turn into a report for the program or your client.
-
-**Set up in 3 steps:**
+- The AI can only touch what your scope file allows. Code checks this. It does not depend on the AI behaving well.
+- Risky actions, like port scans or sending forms, need **your** approval first.
+- Everything the AI does is written to a log. You can turn the log into a report for the program or your client.
 
 ```bash
-python3 bugbro_agent.py init scope.txt          # 1. make a scope file, then edit it
+python3 bugbro_agent.py init scope.txt     # 1. create a scope file, then edit it
 claude mcp add bugbro -- python3 "$PWD/bugbro_agent.py" serve --scope "$PWD/scope.txt"   # 2. connect Claude Code
 ```
 
 3. Ask Claude: *"Recon the program in my scope file. Start passive, check what's alive, and give me the top leads."*
 
-📘 Full guide (Cursor and VS Code setup, approvals, audit reports, limits):
-**[docs/AGENT.md](docs/AGENT.md)**
+📘 Full guide (Cursor and VS Code setup, approvals, audit reports, limits): **[docs/AGENT.md](docs/AGENT.md)**
 
----
+</details>
 
-## Words you may see
+<details>
+<summary><b>Folder layout and tests</b></summary>
+<br>
 
-| Word | Simple meaning |
-|---|---|
-| **Recon** | Looking around a website to learn what is there, before testing it |
-| **Subdomain / sub-website** | A website under the main one, like `shop.example.com` |
-| **Scope** | The list of what you are allowed to test |
-| **Port** | A numbered "door" on a server. Websites usually use 80 and 443 |
-| **Parameter / input** | Something a website reads from you, like `?id=5` in a link |
-| **CORS** | Rules that decide which other websites may read a site's data |
-| **XSS** | A bug that lets someone run their own script on a website |
-| **SQL injection** | A bug that lets someone talk to the website's database |
-| **Lead** | Something worth checking by hand. Not a confirmed bug yet |
-| **Bug bounty** | A program where companies pay you for reporting real security bugs |
-
----
-
-## Folder layout
-
-```
-bugbro/
+```text
+Bugbro/
 ├── serve.py           # the web page (start here)
 ├── ui/index.html      # the web page design
 ├── bugbro.py          # the scanner
 ├── scope_guard.py     # checks what is in scope
 ├── bugbro_agent.py    # Bugbro Agent, for AI assistants
 ├── docs/              # AGENT.md guide and a sample report
-├── examples/          # example scope file
-├── skills/            # Claude Code playbook
-├── tests/             # automatic tests: python3 -m unittest discover -s tests
+├── examples/          # an example scope file
+├── skills/            # a Claude Code playbook
+├── tests/             # automatic tests
 └── runs/              # your scan results (created automatically)
 ```
 
-## A note on honesty
+Run the tests:
 
-Bugbro reports what it actually saw. A match is a **lead to check by hand**, not a confirmed
-vulnerability. Always verify findings yourself before reporting them.
+```bash
+python3 -m unittest discover -s tests
+```
+
+</details>
+
+<br>
 
 ---
 
-*Made for the bug bounty and security learning community. Use it responsibly. ❤️*
+<br>
 
-## License
+## 📖 Words you may see
 
-Released under the [MIT License](LICENSE) © Manish Jangra · [manishjangra.life](https://manishjangra.life)
+| Word | Simple meaning |
+|---|---|
+| **Recon** | Looking around a website to learn what is there, before you test it |
+| **Sub-website / subdomain** | A website under the main one, like `shop.example.com` |
+| **Scope** | The list of what you are allowed to test |
+| **Port** | A numbered "door" on a server. Websites usually use doors 80 and 443 |
+| **Parameter / input** | Something a website reads from you, like `?id=5` in a link |
+| **Exit code** | A number a command gives when it ends. `0` means it worked |
+| **CORS** | Rules that decide which other websites may read a website's data |
+| **XSS** | A bug that lets someone run their own script on a website |
+| **SQL injection** | A bug that lets someone talk to the website's database |
+| **Lead** | Something worth checking by hand. Not a confirmed bug yet |
+| **Bug bounty** | A program where companies pay you for reporting real security bugs |
+
+<br>
+
+---
+
+<br>
+
+## 🤝 Be honest, be safe
+
+Bugbro only reports what it really saw. A match is a **lead to check by hand**, not a confirmed bug.
+Always check findings yourself before you report them, and only test what you are allowed to test.
+
+<br>
+
+<p align="center">
+  Made for the bug bounty and security learning community. Please use it responsibly. ❤️
+  <br><br>
+  Released under the <a href="LICENSE">MIT License</a> © Manish Jangra · <a href="https://manishjangra.life">manishjangra.life</a>
+</p>
