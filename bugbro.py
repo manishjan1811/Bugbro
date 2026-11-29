@@ -42,6 +42,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -89,6 +90,101 @@ class C:
     YELLOW = "" if NO_COLOR else "\033[33m"
     BLUE = "" if NO_COLOR else "\033[34m"
     CYAN = "" if NO_COLOR else "\033[36m"
+
+
+# ============================================================================
+# Live event stream (--events). One JSON line per thing that happens, so the
+# web UI can show which tool ran with which exact command, what it returned,
+# and where every result was saved. Lines start with "@@BB " so they are easy
+# to separate from the human-readable log. Without --events, the same facts
+# are printed as short "$ command" / "-> exit 0" lines instead.
+# ============================================================================
+EVENTS = False
+SHOW_COMMANDS = True
+HTTP_EVENTS_PER_STEP = 100
+_EVT_LOCK = threading.Lock()
+_EVT_N = 0
+_RUN_WORKDIR: Optional[Path] = None
+_CUR_STEP = ""
+_HTTP_SEEN: dict = {}
+
+
+def emit(kind: str, **data) -> int:
+    """Write one event line (only with --events). Returns its sequence number."""
+    global _EVT_N
+    if not EVENTS:
+        return 0
+    with _EVT_LOCK:
+        _EVT_N += 1
+        rec = {"k": kind, "n": _EVT_N, "ts": round(time.time(), 3)}
+        if _CUR_STEP:
+            rec["step"] = _CUR_STEP
+        rec.update(data)
+        try:
+            sys.stdout.write("@@BB " + json.dumps(rec, ensure_ascii=False, separators=(",", ":"), default=str) + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return _EVT_N
+
+
+def _rel(path) -> str:
+    try:
+        if _RUN_WORKDIR is not None:
+            return str(Path(path).resolve().relative_to(_RUN_WORKDIR.resolve()))
+    except (ValueError, OSError):
+        pass
+    return str(path)
+
+
+def _preview(text: str, n: int = 6, width: int = 220) -> list:
+    out = []
+    for ln in (text or "").splitlines():
+        ln = ln.strip()
+        if ln:
+            out.append(ln[:width])
+            if len(out) >= n:
+                break
+    return out
+
+
+def _count_lines(text: str) -> int:
+    return sum(1 for ln in (text or "").splitlines() if ln.strip())
+
+
+def _cmd_text(cmd: list) -> str:
+    try:
+        return shlex.join([str(c) for c in cmd])
+    except Exception:
+        return " ".join(str(c) for c in cmd)
+
+
+def _cmd_start(cmd: list, input_text: Optional[str] = None, display: Optional[str] = None) -> int:
+    text = display or _cmd_text(cmd)
+    if EVENTS:
+        data = {"tool": Path(str(cmd[0])).name if cmd else "?", "cmd": text}
+        if input_text is not None:
+            data["stdin_lines"] = _count_lines(input_text)
+            data["stdin_preview"] = _preview(input_text, 3)
+        return emit("cmd_start", **data)
+    if SHOW_COMMANDS:
+        print(f"    {C.DIM}$ {text}{C.RESET}", flush=True)
+    return 0
+
+
+def _cmd_end(cid: int, name: str, rc: int, secs: float, out: str, err: str, timed_out: bool) -> None:
+    if EVENTS:
+        emit("cmd_end", id=cid, tool=Path(str(name)).name, rc=rc, secs=round(secs, 2), timed_out=timed_out,
+             lines=_count_lines(out), preview=_preview(out), err=_preview("\n".join((err or "").splitlines()[-3:]), 3))
+        return
+    if SHOW_COMMANDS:
+        state = "timed out" if timed_out else f"exit {rc}"
+        print(f"    {C.DIM}-> {Path(str(name)).name}: {state} in {secs:.1f}s, {_count_lines(out)} lines{C.RESET}", flush=True)
+
+
+def _file_event(path: Path, op: str, lines: int) -> None:
+    if EVENTS:
+        emit("file", op=op, path=str(Path(path).resolve()), rel=_rel(path), lines=lines)
 
 
 def ts() -> str:
@@ -272,6 +368,8 @@ class Ctx:
             with open(self.oos_file, "a") as f:
                 for d in new:
                     f.write(d + "\n")
+            emit("blocked", count=len(new), examples=[d[:200] for d in new[:5]])
+            _file_event(self.oos_file, "append", len(new))
 
 
 _STDIN_SCOPE: Optional[str] = None
@@ -339,15 +437,20 @@ def read_lines(path: Path) -> list[str]:
 
 
 def write_lines(path: Path, lines: Iterable[str]) -> None:
+    lines = list(lines)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + ("\n" if lines else ""))
+    _file_event(path, "write", len(lines))
 
 
 def append_lines(path: Path, lines: Iterable[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    n = 0
     with open(path, "a") as f:
         for ln in lines:
             f.write(ln + "\n")
+            n += 1
+    _file_event(path, "append", n)
 
 
 # ============================================================================
@@ -433,6 +536,7 @@ def run_capture(cmd: list[str], timeout: Optional[int] = None,
     if _cancelled():
         return RunResult(name, 124, "", "cancelled: step timeout exceeded", 0.0, True)
     start = time.time()
+    cid = _cmd_start(cmd, input_text)
     try:
         proc = subprocess.Popen(
             cmd, cwd=str(cwd) if cwd else None,
@@ -441,8 +545,10 @@ def run_capture(cmd: list[str], timeout: Optional[int] = None,
             text=True, start_new_session=True,
         )
     except FileNotFoundError:
+        _cmd_end(cid, name, 127, 0.0, "", f"{name}: command not found", False)
         return RunResult(name, 127, "", f"{name}: command not found", 0.0, False)
     except Exception as e:
+        _cmd_end(cid, name, 1, 0.0, "", f"{name}: failed to start ({e})", False)
         return RunResult(name, 1, "", f"{name}: failed to start ({e})", 0.0, False)
 
     _track_proc(proc)
@@ -456,7 +562,9 @@ def run_capture(cmd: list[str], timeout: Optional[int] = None,
         _untrack_proc(proc)
     elapsed = time.time() - start
     rc = 124 if timed_out else proc.returncode
-    return RunResult(name, rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+    res = RunResult(name, rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+    _cmd_end(cid, name, rc, elapsed, res.stdout, res.stderr, timed_out)
+    return res
 
 
 def kill_proc_tree(proc: "subprocess.Popen", name: str = "?") -> tuple[str, str]:
@@ -529,6 +637,7 @@ def run_capture_tracked(cmd: list[str], timeout: Optional[int] = None,
     if _cancelled():
         return RunResult(name, 124, "", "cancelled: step timeout exceeded", 0.0, True)
     start = time.time()
+    cid = _cmd_start(cmd)
     try:
         out_tmp = tempfile.TemporaryFile(mode="w+")
         err_tmp = tempfile.TemporaryFile(mode="w+")
@@ -538,8 +647,10 @@ def run_capture_tracked(cmd: list[str], timeout: Optional[int] = None,
             text=True, start_new_session=True,
         )
     except FileNotFoundError:
+        _cmd_end(cid, name, 127, 0.0, "", f"{name}: command not found", False)
         return RunResult(name, 127, "", f"{name}: command not found", 0.0, False)
     except Exception as e:
+        _cmd_end(cid, name, 1, 0.0, "", f"{name}: failed to start ({e})", False)
         return RunResult(name, 1, "", f"{name}: failed to start ({e})", 0.0, False)
 
     _track_proc(proc)
@@ -598,7 +709,9 @@ def run_capture_tracked(cmd: list[str], timeout: Optional[int] = None,
 
     elapsed = time.time() - start
     rc = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
-    return RunResult(name, rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+    res = RunResult(name, rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+    _cmd_end(cid, name, rc, elapsed, res.stdout, res.stderr, timed_out)
+    return res
 
 
 def pipe_capture(producer_cmd: list[str], consumer_cmd: list[str],
@@ -608,6 +721,7 @@ def pipe_capture(producer_cmd: list[str], consumer_cmd: list[str],
         return RunResult(consumer_cmd[0] if consumer_cmd else "?", 124, "",
                          "cancelled: step timeout exceeded", 0.0, True)
     start = time.time()
+    cid = _cmd_start(consumer_cmd, display=f"{_cmd_text(producer_cmd)} | {_cmd_text(consumer_cmd)}")
     try:
         p1 = subprocess.Popen(producer_cmd, cwd=str(cwd) if cwd else None,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -618,6 +732,7 @@ def pipe_capture(producer_cmd: list[str], consumer_cmd: list[str],
         if p1.stdout:
             p1.stdout.close()
     except FileNotFoundError as e:
+        _cmd_end(cid, consumer_cmd[0], 127, 0.0, "", str(e), False)
         return RunResult(consumer_cmd[0], 127, "", str(e), 0.0, False)
     _track_proc(p1)
     _track_proc(p2)
@@ -634,7 +749,9 @@ def pipe_capture(producer_cmd: list[str], consumer_cmd: list[str],
     p1.wait(timeout=5) if not timed_out else None
     elapsed = time.time() - start
     rc = 124 if timed_out else p2.returncode
-    return RunResult(consumer_cmd[0], rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+    res = RunResult(consumer_cmd[0], rc, strip_ansi(out or ""), strip_ansi(errt or ""), elapsed, timed_out)
+    _cmd_end(cid, consumer_cmd[0], rc, elapsed, res.stdout, res.stderr, timed_out)
+    return res
 
 
 # Known banner / progress-narration lines that some tools print to stdout
@@ -851,6 +968,23 @@ def http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
                 allow_redirects: bool = False, max_body: int = 2_000_000,
                 scope_check: Optional[Callable[[str], bool]] = None,
                 passive_source: bool = False) -> Fetch:
+    t0 = time.time()
+    f = _http_fetch(url, method, headers, data, timeout, allow_redirects, max_body, scope_check, passive_source)
+    if EVENTS:
+        key = _CUR_STEP or "-"
+        with _EVT_LOCK:
+            seen = _HTTP_SEEN[key] = _HTTP_SEEN.get(key, 0) + 1
+        if seen <= HTTP_EVENTS_PER_STEP:
+            emit("http", method=method, url=str(url)[:300], status=f.status, ms=int((time.time() - t0) * 1000),
+                 bytes=len(f.body or b""), err=(f.error or "")[:200] or None)
+    return f
+
+
+def _http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
+                data: Optional[bytes] = None, timeout: int = 10,
+                allow_redirects: bool = False, max_body: int = 2_000_000,
+                scope_check: Optional[Callable[[str], bool]] = None,
+                passive_source: bool = False) -> Fetch:
     # Honour the current step's wall-clock budget: once step_timeout_guard() has
     # cancelled this step, every remaining fetch returns at once instead of
     # continuing to hit the target from an abandoned background thread.
@@ -1025,6 +1159,14 @@ def step_subdomains(ctx: Ctx) -> StepResult:
     # surface it, which silently fails the whole run on such targets).
     found: set[str] = {ctx.domain}
     notes = []
+    # Hosts the program's scope names explicitly are known assets even when no
+    # public source lists them (common for "+ api.company.com" style scopes).
+    if ctx.guard is not None:
+        listed = {r.value for r in ctx.guard.rules
+                  if r.allow and r.kind == "host" and (r.value == ctx.domain or r.value.endswith("." + ctx.domain))}
+        if listed:
+            found.update(listed)
+            notes.append(f"scope-file:+{len(listed)}")
 
     if have("subfinder"):
         r = run_capture(["subfinder", "-d", ctx.domain, "-all", "-silent"], timeout=ctx.tool_timeout())
@@ -1281,7 +1423,9 @@ def step_params(ctx: Ctx) -> StepResult:
     write_lines(ctx.path("parameter_files", "all_parameters.txt"), in_scope_params)
 
     if not in_scope_params:
-        return StepResult("params", "FAIL", time.time() - t0, detail="no in-scope parameters/URLs collected; " + ", ".join(notes))
+        # Finding nothing is a result, not a failure: later steps simply get an empty list.
+        return StepResult("params", "OK", time.time() - t0, count=0,
+                          detail="no in-scope parameters/URLs found; " + ", ".join(notes))
     return StepResult("params", "OK", time.time() - t0, count=len(in_scope_params),
                        out_of_scope_dropped=len(dropped), detail=", ".join(notes))
 
@@ -1963,8 +2107,29 @@ def step_summary(ctx: Ctx) -> StepResult:
         "out_of_scope_requests_blocked": ctx.out_of_scope_total,
     }
     ctx.path("summary.json").write_text(json.dumps(summary, indent=2))
+    _file_event(ctx.path("summary.json"), "write", len(summary) + 2)
+    emit("summary", **summary)
     return StepResult("summary", "OK", time.time() - t0, detail=f"out-of-scope blocked total: {ctx.out_of_scope_total}")
 
+
+# Tools each step may run (for showing the plan; a missing tool is skipped).
+# "bugbro" means requests Bugbro makes itself, through the scope guard.
+STEP_TOOLS: dict = {
+    "01_nmap": ["nmap"],
+    "02_subdomains": ["subfinder", "findomain", "assetfinder", "crt.sh"],
+    "03_liveness": ["httpx", "httprobe"],
+    "04_visual": ["puredns", "httpx", "aquatone"],
+    "05_ports": ["naabu", "rustscan"],
+    "06_dirs": ["feroxbuster"],
+    "07_params": ["waybackurls", "gau", "gauplus", "hakrawler", "arjun"],
+    "08_enrich": ["bugbro", "katana", "paramspider", "waymore", "subjs", "getJS", "linkfinder"],
+    "09_regex": ["gf", "bugbro"],
+    "10_tierA": ["bugbro"],
+    "11_deep": ["uro", "kxss", "dalfox", "corsy", "sqlmap"],
+    "12_secretfinder": ["secretfinder"],
+    "13_takeover": ["nuclei", "subjack"],
+    "14_summary": [],
+}
 
 STEPS: list[tuple[str, str, Callable[[Ctx], StepResult]]] = [
     ("01_nmap", "Nmap baseline on apex", step_nmap),
@@ -2004,10 +2169,14 @@ def reset_checkpoints(ctx: Ctx) -> None:
 
 
 def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], resume: bool, step_timeout: int) -> None:
+    global _CUR_STEP
     if resume and is_done(ctx, tag):
         log(f"[RESUME] skipping {tag} ({title_}) - already completed")
+        emit("step_end", tag=tag, title=title_, status="SKIP", secs=0, detail="already completed (resume)")
         return
     title(title_)
+    _CUR_STEP = tag
+    emit("step_start", tag=tag, title=title_, tools=STEP_TOOLS.get(tag, []))
     t0 = time.time()
     try:
         result, timed_out = step_timeout_guard(fn, step_timeout, ctx)
@@ -2019,6 +2188,10 @@ def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], 
         result = StepResult(title_, "FAIL", time.time() - t0, detail=f"unhandled exception: {e}")
     ctx.record(result)
     ctx.results_by_tag[tag] = result
+    emit("step_end", tag=tag, title=title_, status=result.status, secs=round(result.duration, 1),
+         detail=result.detail[:400], count=result.count, oos=result.out_of_scope_dropped,
+         http=_HTTP_SEEN.get(tag, 0))
+    _CUR_STEP = ""
     # Allowlist, not denylist: only OK/SKIP genuinely mean "nothing left to
     # do here". FAIL and PARTIAL clearly shouldn't count as done - and a real
     # run just proved TIMEOUT must not either: when the *outer* step-timeout
@@ -2107,6 +2280,7 @@ def write_json_report(ctx: Ctx) -> None:
         "steps": ordered_steps,
     }
     report_path.write_text(json.dumps(data, indent=2))
+    _file_event(report_path, "write", len(ordered_steps))
 
 
 # ============================================================================
@@ -2135,6 +2309,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fresh", action="store_true", help="wipe checkpoints and start over")
     p.add_argument("--yes", "-y", action="store_true", help="non-interactive (assume yes)")
     p.add_argument("--json", action="store_true", help="only print the final JSON report, no colored UI")
+    p.add_argument("--events", action="store_true",
+                   help="print one JSON event line (prefixed '@@BB ') per step, tool command, saved file and request; "
+                        "used by the web UI to show everything live")
     p.add_argument("--no-color", action="store_true")
     p.add_argument("--timeout", type=int, default=120, help="base per-tool-call timeout in seconds (default 120)")
     p.add_argument("--step-timeout", type=int, default=900,
@@ -2221,6 +2398,15 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
             reset_checkpoints(ctx)
 
     only = set(args.only.split(",")) if args.only else None
+    global _RUN_WORKDIR, _HTTP_SEEN
+    _RUN_WORKDIR = workdir
+    _HTTP_SEEN = {}
+    planned = [t for t, _, _ in STEPS if not only or t in only or t == "14_summary"]
+    emit("run_start", domain=domain, mode=args.mode, workdir=str(workdir.resolve()),
+         scope=(ctx.guard.source if ctx.guard else f"{domain} and its subdomains"),
+         scope_sha256=(ctx.guard.sha256 if ctx.guard else None),
+         exclude=ctx.deny, rate_limit=getattr(args, "rate_limit", None), crawler=not args.no_katana,
+         steps=[{"tag": t, "title": ti, "tools": STEP_TOOLS.get(t, [])} for t, ti, _ in STEPS if t in planned])
 
     if not args.json:
         print(f"{C.BOLD}bugscan.py{C.RESET} - domain={domain} mode={args.mode} workdir={workdir}")
@@ -2260,6 +2446,9 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
                   step_timeout=args.step_timeout)
 
     write_json_report(ctx)
+    rc = 1 if any(r.status in BAD_STATES for r in ctx.results) else 0
+    emit("run_end", rc=rc, workdir=str(workdir.resolve()), report=str(ctx.path("report.json").resolve()),
+         summary=str(ctx.path("summary.json").resolve()), out_of_scope_blocked=ctx.out_of_scope_total)
     if args.json:
         print(json.dumps({"domain": domain, "steps": [vars(r) for r in ctx.results],
                            "out_of_scope_blocked": ctx.out_of_scope_total}, indent=2))
@@ -2272,9 +2461,11 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    global NO_COLOR
+    global NO_COLOR, EVENTS, SHOW_COMMANDS
     if args.no_color:
         NO_COLOR = True
+    EVENTS = bool(args.events)
+    SHOW_COMMANDS = not args.json
 
     target = args.target
     if Path(target).is_file():
