@@ -169,6 +169,14 @@ python3 vaptools.py
 
 Khatam hone ke baad saari Terminal windows band karo. Phir nayi window kholo aur Bugbro dobara start karo (Step 4 aur 5).
 
+Apna setup kabhi bhi check karne ke liye chalao:
+
+```bash
+python3 bugbro.py --doctor
+```
+
+Ye har tool ka version dikhata hai, check karta hai ki `httpx` sahi wala hai (ProjectDiscovery ka, us naam ka Python wala nahi), aur batata hai ki kaunsi folder wordlist use hogi aur nuclei templates kitne purane hain.
+
 > [!NOTE]
 > Ye step skip bhi kar sakte ho. Bugbro phir bhi chalega, bas jo tool missing hai use skip kar dega.
 > Page pe dikhta hai kitne tools ready hain, jaise **Tools ready 18/24**, aur kaunse missing hain.
@@ -212,7 +220,7 @@ Right side me **What will run** har step aur uske tools dikhata hai. Kata hua (c
 | 📁 **Results folder** | Wo folder jahan ye scan save ho raha hai, poore path ke saath. **Copy** se copy karo |
 | ⌨️ **Command Bugbro is running** | Wo exact command jisse ye scan shuru hua |
 | 🟩 **Hari bar** | 15 me se kitne steps ho gaye. Neeche likha hai **abhi** kya chal raha hai aur **agla** kya chalega |
-| 📋 **Pipeline** (left) | Har step order me, uske tools ke saath. ✔️ ho gaya, 🔄 chal raha, **Agla**, ya skip |
+| 📋 **Pipeline** (left) | Har step order me, uske tools ke saath. ✔️ ho gaya, 🔄 chal raha, **Agla**, ya skip. Chal raha step batata hai kitna hua, jaise *10 me se 3 nuclei chunk ho gaye · lagbhag 2m baaki* |
 | 🖥️ **Live console** (right) | Bilkul terminal jaisa: har tool ki exact command, exit code, kitna time laga, pehle kuch results, aur har saved file (poore path ke saath) |
 | ⏹️ **Stop / Roko** (upar right) | Scan rok deta hai. Ab tak jo mila wo save rehta hai |
 
@@ -247,7 +255,7 @@ Scan khatam hone pe kuch numbers aur saved files ki list dikhti hai.
 | ⚪ | **Sub-websites mili** | Tumhari website ke neeche mile naam |
 | ⚪ | **Online** | Jin sub-websites ne jawab diya. Inhi ko test karna hai |
 | ⚪ | **Input wale links** | Jo links input lete hain, jaise `?id=5`. Haath se test karne ki achhi jagah |
-| 🟠 | **Known issues** | *nuclei* templates ke matches (Deep scan) |
+| 🟠 | **Known issues** | *nuclei* templates ke matches (Deep scan). Har website ko uski technology ke templates bhi milte hain, jaise WordPress ya Nginx |
 | 🟠 | **Risky CORS** | Dusri websites shayad private data padh sakti hain |
 | 🟠 | **Possible takeovers** | Sub-websites jo shayad koi aur claim kar sakta hai |
 | 🟠 | **Path traversal** | Website shayad wo files dikha rahi hai jo private honi chahiye |
@@ -365,6 +373,14 @@ Agar scan beech me ruk jaye, to `--resume` smart step ko wahin se aage chalata h
 Problem pe click karo, hal dikhega.
 
 <details>
+<summary>❓ <b>Step 6 bolta hai "no directory wordlist found"</b></summary>
+<br>
+
+Folder brute force ke liye folder names ki list chahiye. SecLists install karo (macOS pe `brew install seclists`, Ubuntu/Kali pe `sudo apt install seclists`), ya apni list do: `--wordlist /path/to/list.txt`. `python3 bugbro.py --doctor` chalao, wo batayega kaunsi list use hogi.
+
+</details>
+
+<details>
 <summary>❌ <b>"command not found: python3"</b></summary>
 <br>
 
@@ -454,12 +470,17 @@ python3 bugbro.py example.com --scope-file scope.txt    # program ka exact scope
 |---|---|
 | `--mode quick\|deep` | Kitna gehra scan (default: `deep`) |
 | `--workdir PATH` | Results kahan save hon (default: website ke naam ka folder) |
-| `--resume` | Ruka hua scan wahin se continue karo |
+| `--resume` | Ruka hua scan wahin se continue karo. Koi step tabhi skip hota hai jab wo OK khatam hua ho aur uski koi cheez na badli ho: input files, mode, scope, installed tools aur options. Isliye pehle `--mode quick` aur phir `--resume --mode deep` chalao to deep wale steps bhi chalte hain |
+| `--resume=trust` | Continue karo aur pehle khatam hua har step bina in checks ke skip karo (purana tareeka) |
+| `--doctor` | Setup check karo aur ruk jao (website ki zaroorat nahi) |
+| `--wordlist FILE` | Step 6 ki folder wordlist. Iske bina Bugbro `BUGBRO_WORDLIST`, phir SecLists (`raft-medium-directories.txt`, phir `common.txt`), phir Kali wali list dekhta hai, aur batata hai kaunsi use ki |
 | `--no-katana` | Bhaari crawler skip karo (tez aur halka) |
 | `--limit N` | Har step me zyada se zyada N links |
 | `--deny host1,host2` | In sub-websites ko kabhi mat chhuo |
 | `--scope-file scope.txt` | Program ka exact scope follow karo (neeche dekho) |
-| `--rate-limit N` | Dheere chalo: lagbhag N requests per second, jo tools support karte hain unke liye |
+| `--rate-limit N` | Dheere chalo: total lagbhag N requests per second, Bugbro ki apni requests aur jo tools support karte hain unke liye (dalfox aur sqlmap ko `--delay`, feroxbuster ko `--rate-limit` milta hai) |
+| `--host-rate-limit N` | Ek website ko Bugbro ki apni max N requests per second (default 10). Jo websites 403/429 de chuki hain ya WAF ke peeche hain unhe aadhi |
+| `--max-host-errors N` | Lagaatar N network errors ke baad website ko kuch mat bhejo (default 5). "Too many requests" aane pe utni der rukta hai jitna website kahe (`Retry-After`), aur doosri baar baaki scan ke liye ruk jata hai |
 | `--only 02_subdomains,03_liveness` | Sirf kuch steps chalao |
 | `--brain off\|notes\|light\|active` | Smart step ka sabse upar ka level (default: Deep me `active`, Quick me `light`) |
 | `--brain-budget N` | Smart step zyada se zyada kitni extra requests bheje (default: 250) |

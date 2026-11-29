@@ -513,7 +513,9 @@ en: {
   a_ran: "ran", a_reused: "reused an earlier result", a_queued: "queued for a human", a_needs_approval: "needs approval",
   a_blocked_scope: "blocked by the scope check", a_over_budget: "over budget", a_skipped_host: "host paused",
   a_skipped_limit: "skipped: rule limit reached", a_error: "rule error", b_req: "{n} requests", b_req1: "1 request", b_noreq: "no requests",
-  c_paused: "paused {h} for the rest of the run: {r}",
+  c_paused: "paused {h} for the rest of the run: {r}", c_cool: "{h} asked to slow down ({r}): waiting {s}s",
+  c_resume: "Resuming: {n} interrupted step(s) will run again: {l}",
+  p_items: "{d} of {t} {u} done", p_eta: " · about {s} left", p_beat: "still working · {s}",
   rawlog: "Raw log"
 },
 hl: {
@@ -564,7 +566,9 @@ hl: {
   a_ran: "chala", a_reused: "pehle ka result use kiya", a_queued: "insaan ke liye queue kiya", a_needs_approval: "approval chahiye",
   a_blocked_scope: "scope check ne roka", a_over_budget: "budget khatam", a_skipped_host: "host ruka hua hai",
   a_skipped_limit: "skip: rule ki limit poori", a_error: "rule me error", b_req: "{n} requests", b_req1: "1 request", b_noreq: "koi request nahi",
-  c_paused: "{h} ko is run ke liye roka: {r}",
+  c_paused: "{h} ko is run ke liye roka: {r}", c_cool: "{h} ne dheere chalne ko kaha ({r}): {s}s ruk rahe hain",
+  c_resume: "Resume: {n} beech me ruke step(s) dobara chalenge: {l}",
+  p_items: "{t} me se {d} {u} ho gaye", p_eta: " · lagbhag {s} baaki", p_beat: "abhi bhi chal raha hai · {s}",
   rawlog: "Raw log"
 }};
 
@@ -887,6 +891,7 @@ function renderRun() {
       mid.append(chips);
     }
     if (x && x.detail) mid.append(el("div", "dt", x.detail));
+    if (x && x.status === "running") { const pg = lastProgress(p.tag); if (pg) mid.append(el("div", "dt", progressText(pg))); }
     li.append(mid);
     li.append(el("div", "tm" + (isNext ? " next" : ""), isNext ? t("s_next") : (x && x.seconds != null && x.status !== "running" ? fmtSecs(x.seconds) : t("s_" + status))));
     ol.append(li);
@@ -938,6 +943,15 @@ function renderBrain(sum) {
     });
 }
 
+function lastProgress(tag) {
+  for (let i = R.events.length - 1; i >= 0; i--) { const e = R.events[i]; if (e.k === "progress" && e.step === tag) return e; if (e.k === "step_start" && e.tag === tag) break; }
+  return null;
+}
+function progressText(e) {
+  if (e.heartbeat) return t("p_beat", {s: fmtDur(e.elapsed_s || 0)});
+  return t("p_items", {d: (e.done || 0).toLocaleString(), t: (e.total || 0).toLocaleString(), u: e.unit || ""}) + (e.eta_s ? t("p_eta", {s: fmtDur(e.eta_s)}) : "");
+}
+
 /* ---------------- live console ---------------- */
 function line(kind, ts, nodes) {
   const row = el("div", "ln k-" + kind); row.append(el("span", "ts", ts ? fmtClock(ts) : ""));
@@ -962,6 +976,7 @@ function renderEvent(e) {
       wrap.append(line("info", null, [sp("c-res", t("c_folder", {p: ""})), sp("c-tool", short(e.workdir)), copyBtn(e.workdir)]));
       if (e.scope) wrap.append(line("info", null, [sp("c-res", t("c_scope", {s: short(e.scope)}) + (e.scope_sha256 ? "  sha256 " + String(e.scope_sha256).slice(0, 12) : ""))]));
       if (e.exclude && e.exclude.length) wrap.append(line("info", null, [sp("c-res", "deny: " + e.exclude.join(", "))]));
+      if (e.resume && (e.interrupted || []).length) wrap.append(line("info", null, [sp("c-warn", t("c_resume", {n: e.interrupted.length, l: e.interrupted.join(", ")}))]));
       return wrap;
     }
     case "step_start": {
@@ -1012,6 +1027,10 @@ function renderEvent(e) {
         sp("c-res", "  ·  " + actionText(e.action) + (e.queue_id ? " (" + e.queue_id + ")" : "") + (e.tier === "notes" ? "" : "  ·  " + reqText(e.requests)) + (e.result ? "  ·  " : "")),
         sp(isLead(e) ? (e.severity === "high" ? "c-bad" : "c-warn") : skip ? "c-res" : "c-ok", e.result || "")]));
       return wrap;
+    }
+    case "progress": return null;
+    case "host_cooldown": {
+      return line("blocked", e.ts, [sp("c-warn", "  ⏸ " + t("c_cool", {h: e.host || "?", r: e.reason || "", s: e.secs || 0}))]);
     }
     case "host_paused": {
       return line("blocked", e.ts, [sp("c-warn", "  ⏸ " + t("c_paused", {h: e.host || "?", r: e.reason || ""}))]);

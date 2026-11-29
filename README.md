@@ -169,6 +169,14 @@ python3 vaptools.py
 
 When it finishes, close all Terminal windows. Then open a new one and start Bugbro again (Steps 4 and 5).
 
+To check your setup at any time, run:
+
+```bash
+python3 bugbro.py --doctor
+```
+
+It lists every tool with its version, checks that `httpx` is the right one (ProjectDiscovery's, not the Python one with the same name), and says which folder wordlist will be used and how old your nuclei templates are.
+
 > [!NOTE]
 > You can skip this step. Bugbro still works, and simply skips any tool that is missing.
 > The page shows how many tools are ready, for example **Tools ready 18/24**, and names the missing ones.
@@ -209,7 +217,7 @@ On the right side, **What will run** shows every step and its tools. A crossed-o
 | 📁 **Results folder** | The full path of the folder where this scan is saved. Click **Copy** to copy it |
 | ⌨️ **Command Bugbro is running** | The exact command line that started this scan |
 | 🟩 **Green bar** | How many of the 15 steps are done. Below it: what runs **now** and what runs **next** |
-| 📋 **Pipeline** (left) | Every step in order, with its tools. ✔️ done, 🔄 running, **Next**, or skipped |
+| 📋 **Pipeline** (left) | Every step in order, with its tools. ✔️ done, 🔄 running, **Next**, or skipped. A running step shows how far it is, like *3 of 10 nuclei chunks done · about 2m left* |
 | 🖥️ **Live console** (right) | Like a terminal: each tool's exact command, its exit code, the time it took, the first results, and every file it saved (with the full path) |
 | ⏹️ **Stop** (top right) | Stops the scan. Everything found so far is kept |
 
@@ -245,7 +253,7 @@ When the scan ends, you see some numbers and a list of saved files.
 | ⚪ | **Sub-websites found** | Names found under your website |
 | ⚪ | **Online** | Sub-websites that answered. These are the ones to test |
 | ⚪ | **Links with inputs** | Links that take input, like `?id=5`. Good places to test by hand |
-| 🟠 | **Known-issue matches** | Matches from *nuclei* templates (Deep scan) |
+| 🟠 | **Known-issue matches** | Matches from *nuclei* templates (Deep scan). Each website also gets the templates for the technology it runs, like WordPress or Nginx |
 | 🟠 | **Risky CORS** | Other websites might be able to read private data |
 | 🟠 | **Possible takeovers** | Sub-websites that someone else might be able to claim |
 | 🟠 | **Path traversal** | The website might show files it should keep private |
@@ -363,6 +371,14 @@ If a scan stops early, `--resume` continues the smart step without repeating fin
 Click a problem to see the fix.
 
 <details>
+<summary>❓ <b>Step 6 says "no directory wordlist found"</b></summary>
+<br>
+
+Folder brute forcing needs a list of folder names. Install SecLists (`brew install seclists` on macOS, `sudo apt install seclists` on Ubuntu/Kali), or give your own list with `--wordlist /path/to/list.txt`. Run `python3 bugbro.py --doctor` to see which list Bugbro will use.
+
+</details>
+
+<details>
 <summary>❌ <b>"command not found: python3"</b></summary>
 <br>
 
@@ -452,12 +468,17 @@ python3 bugbro.py example.com --scope-file scope.txt    # follow a program's exa
 |---|---|
 | `--mode quick\|deep` | How thorough to be (default: `deep`) |
 | `--workdir PATH` | Where to save the results (default: a folder named after the website) |
-| `--resume` | Continue a scan that stopped |
+| `--resume` | Continue a scan that stopped. A step is skipped only if it finished OK and nothing it depends on changed: its input files, the mode, the scope, the installed tools and its options. So `--mode quick` first and then `--resume --mode deep` runs the deep-only steps |
+| `--resume=trust` | Continue and skip every step that finished before, without those checks (the old behaviour) |
+| `--doctor` | Check the setup and exit (no website needed) |
+| `--wordlist FILE` | Folder wordlist for step 6. Without it Bugbro looks at `BUGBRO_WORDLIST`, then SecLists (`raft-medium-directories.txt`, then `common.txt`), then the Kali list, and says which one it used |
 | `--no-katana` | Skip the heavy crawler (faster, lighter) |
 | `--limit N` | Process at most N links in each step |
 | `--deny host1,host2` | Never touch these sub-websites |
 | `--scope-file scope.txt` | Follow a program's exact scope (see below) |
-| `--rate-limit N` | Go slower: about N requests per second, for tools that support it |
+| `--rate-limit N` | Go slower: about N requests per second in total, for Bugbro's own requests and for tools that support it (dalfox and sqlmap get a matching `--delay`, feroxbuster a `--rate-limit`) |
+| `--host-rate-limit N` | At most N of Bugbro's own requests per second to one website (default 10). Websites that answered 403/429 or sit behind a WAF get half |
+| `--max-host-errors N` | Stop sending to a website after N network errors in a row (default 5). A "too many requests" answer pauses it for the time it asks (`Retry-After`), and a second one for the rest of the scan |
 | `--only 02_subdomains,03_liveness` | Run only some steps |
 | `--brain off\|notes\|light\|active` | Highest level for the smart step (default: `active` in Deep, `light` in Quick) |
 | `--brain-budget N` | Most extra requests the smart step may send (default: 250) |

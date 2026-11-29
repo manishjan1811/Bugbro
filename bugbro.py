@@ -129,6 +129,33 @@ def emit(kind: str, **data) -> int:
         return _EVT_N
 
 
+_PROGRESS_LAST: dict = {}
+
+
+def emit_progress(done: int, total: int, unit: str, t0: float, force: bool = False) -> None:
+    """A 'progress' event inside a step: {done, total, unit, eta_s}. At most one every 2 s
+    per step and unit (plus the last one), so the live console stays readable."""
+    if not EVENTS:
+        return
+    now = time.time()
+    key = (_CUR_STEP, unit)
+    if not force and done < total and now - _PROGRESS_LAST.get(key, 0) < 2:
+        return
+    _PROGRESS_LAST[key] = now
+    eta = round((now - t0) / done * (total - done)) if done and total and done < total else (0 if done >= total else None)
+    emit("progress", done=done, total=total, unit=unit, eta_s=eta)
+
+
+def with_progress(items, total: int, unit: str):
+    """Wrap an iterator of results (e.g. ex.map(...)) so each finished item reports progress."""
+    t0 = time.time()
+    n = 0
+    for x in items:
+        n += 1
+        emit_progress(n, total, unit, t0, force=(n == total))
+        yield x
+
+
 def _rel(path) -> str:
     try:
         if _RUN_WORKDIR is not None:
@@ -284,6 +311,8 @@ class Ctx:
         # Every urllib connection from here on is checked and pinned by this guard
         # (set here, not later, so no code path can build a Ctx and skip it).
         set_pin_guard(self.guard)
+        _GATE.configure(getattr(args, "rate_limit", None), getattr(args, "host_rate_limit", None),
+                        getattr(args, "max_host_errors", 5))
 
     def in_scope(self, host: str) -> bool:
         """Is this NAME in scope? Apex-or-subdomain match minus --deny, or the
@@ -964,13 +993,68 @@ class Fetch:
 PASSIVE_SOURCES = {"crt.sh"}
 
 
-# Host-health circuit breaker for every request Bugbro makes itself: a host that
-# answers 429, sends Retry-After (429/503) or times out PAUSE_AFTER_TIMEOUTS times in a
-# row is paused for the rest of the run. Later requests to it return at once with an
-# error instead of piling more load on a host that is already pushing back.
-PAUSE_AFTER_TIMEOUTS = 3
+# ---------------------------------------------------------------------------
+# Politeness for every request Bugbro makes ITSELF (CORS, NoSQLi, traversal, redirect,
+# cache, JS HEAD, the brain, ...). External tools get --rate-limit / --delay flags.
+#
+#  * Rate gate: a token bucket (burst 1) with a global rate (--rate-limit) and a per-host
+#    rate (--host-rate-limit, default 10/s). Hosts that answered 403/429 in the 04_visual
+#    profile, or sit behind a WAF/CDN, get half the per-host rate.
+#  * Retry-After: the first 429 (or 503 + Retry-After) puts the host in a cool-down for
+#    that many seconds (30 s without the header); requests during it fail at once without
+#    being sent. A second one, or a Retry-After over 5 minutes, pauses the host for the run.
+#  * Network errors: --max-host-errors errors in a row (timeouts, refused, reset, DNS) pause
+#    the host for the run, like nuclei's -mhe. Every pause is reported.
+# ---------------------------------------------------------------------------
+MAX_COOLDOWN = 300
+DEFAULT_COOLDOWN = 30
 _HOST_HEALTH: dict = {}
 _HEALTH_LOCK = threading.Lock()
+_NOT_NETWORK_ERRORS = ("refused", "cancelled", "host paused", "cooling down", "not a fetchable", "not an allowed")
+
+
+class _RateGate:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.global_rate: Optional[float] = None
+        self.host_rate: Optional[float] = None
+        self.max_errors = 5
+        self.slow_hosts: set = set()
+        self.next_global = 0.0
+        self.next_host: dict = {}
+        self.cooldown: dict = {}
+
+    def configure(self, global_rate: Optional[float], host_rate: Optional[float], max_errors: int) -> None:
+        with self.lock:
+            self.global_rate = float(global_rate) if global_rate else None
+            self.host_rate = float(host_rate) if host_rate else None
+            self.max_errors = max(1, int(max_errors))
+
+    def per_host(self, host: str) -> Optional[float]:
+        r = self.host_rate or self.global_rate
+        return r / 2 if r and host in self.slow_hosts else r
+
+    def take(self, host: str) -> Optional[str]:
+        """Wait for this host's next slot. Returns a reason instead when it is cooling down."""
+        with self.lock:
+            now = time.monotonic()
+            until = self.cooldown.get(host, 0)
+            if now < until:
+                return f"cooling down after Retry-After ({until - now:.0f}s left)"
+            t = now
+            if self.global_rate:
+                t = max(t, self.next_global)
+                self.next_global = t + 1.0 / self.global_rate
+            hr = self.per_host(host)
+            if hr:
+                t = max(t, self.next_host.get(host, 0.0))
+                self.next_host[host] = t + 1.0 / hr
+        if t > now:
+            time.sleep(t - now)
+        return None
+
+
+_GATE = _RateGate()
 
 
 def host_paused(host: str) -> Optional[str]:
@@ -978,30 +1062,87 @@ def host_paused(host: str) -> Optional[str]:
         return (_HOST_HEALTH.get(host) or {}).get("paused")
 
 
+def _retry_after_seconds(value: Optional[str]) -> int:
+    if not value:
+        return DEFAULT_COOLDOWN
+    v = str(value).strip()
+    if v.isdigit():
+        return int(v)
+    try:  # HTTP-date form
+        from email.utils import parsedate_to_datetime
+        return max(0, int(parsedate_to_datetime(v).timestamp() - time.time()))
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return DEFAULT_COOLDOWN
+
+
 def _note_health(host: str, f: "Fetch") -> None:
     ra = next((str(v) for k, v in (f.headers or {}).items() if str(k).lower() == "retry-after"), None)
-    newly = None
+    newly = cooling = None
     with _HEALTH_LOCK:
-        h = _HOST_HEALTH.setdefault(host, {"timeouts": 0, "paused": None})
+        h = _HOST_HEALTH.setdefault(host, {"errors": 0, "pushback": 0, "paused": None})
         if h["paused"]:
             return
         if f.status == 429 or (ra and f.status in (429, 503)):
-            h["paused"] = newly = f"HTTP {f.status}" + (f", Retry-After {ra[:20]}" if ra else "")
-        elif f.status == 0 and f.error and "timed out" in f.error.lower():
-            h["timeouts"] += 1
-            if h["timeouts"] >= PAUSE_AFTER_TIMEOUTS:
-                h["paused"] = newly = f"{PAUSE_AFTER_TIMEOUTS} timeouts in a row"
+            h["pushback"] += 1
+            secs = _retry_after_seconds(ra)
+            label = f"HTTP {f.status}" + (f", Retry-After {ra[:20]}" if ra else "")
+            if h["pushback"] >= 2 or secs > MAX_COOLDOWN:
+                h["paused"] = newly = label + ("" if h["pushback"] < 2 else " (again)")
+            else:
+                cooling = (label, secs)
+        elif f.status == 0 and f.error and not any(x in f.error.lower() for x in _NOT_NETWORK_ERRORS):
+            h["errors"] += 1
+            if h["errors"] >= _GATE.max_errors:
+                h["paused"] = newly = f"{h['errors']} network errors in a row (last: {f.error[:80]})"
         elif f.status:
-            h["timeouts"] = 0
+            h["errors"] = 0
+    if cooling:
+        with _GATE.lock:
+            _GATE.cooldown[host] = time.monotonic() + cooling[1]
+        emit("host_cooldown", host=host, reason=cooling[0], secs=cooling[1])
+        if not EVENTS:
+            warn(f"{host}: {cooling[0]}; waiting {cooling[1]}s before the next request to it")
     if newly:
         emit("host_paused", host=host, reason=newly)
         if not EVENTS:
             warn(f"{host}: paused for the rest of this run ({newly})")
 
 
+def refresh_host_hints(ctx: "Ctx") -> None:
+    """Hosts that answered 403/429 in the 04_visual profile, or sit behind a WAF/CDN,
+    get half the per-host rate (read before every step, so new profiles count)."""
+    slow = set(h for h, t in brain.collect_host_tags(ctx.workdir).items() if "waf" in t)
+    for url, _rest, items in brain._profile_lines(brain.Facts(ctx.workdir)):
+        if items & {"403", "429"}:
+            slow.add(host_of(url))
+    with _GATE.lock:
+        _GATE.slow_hosts = slow
+
+
+def reset_host_state() -> None:
+    """Forget pauses, cool-downs and rate slots (a new run, or a test)."""
+    with _HEALTH_LOCK:
+        _HOST_HEALTH.clear()
+    with _GATE.lock:
+        _GATE.cooldown.clear()
+        _GATE.next_host.clear()
+        _GATE.next_global = 0.0
+        _GATE.slow_hosts = set()
+
+
+def paused_hosts() -> dict:
+    with _HEALTH_LOCK:
+        return {h: v["paused"] for h, v in _HOST_HEALTH.items() if v.get("paused")}
+
+
+def tool_rate(ctx: "Ctx") -> Optional[float]:
+    """Requests/second to hand to external tools: only when --rate-limit was given."""
+    return float(ctx.args.rate_limit) if getattr(ctx.args, "rate_limit", None) else None
+
+
 def save_host_health(ctx: "Ctx") -> None:
     with _HEALTH_LOCK:
-        data = {h: v for h, v in _HOST_HEALTH.items() if v.get("paused") or v.get("timeouts")}
+        data = {h: v for h, v in _HOST_HEALTH.items() if v.get("paused") or v.get("errors") or v.get("pushback")}
     if data:
         ctx.path("host_health.json").write_text(json.dumps(data, indent=2))
 
@@ -1015,7 +1156,8 @@ def load_host_health(ctx: "Ctx") -> None:
     with _HEALTH_LOCK:
         for h, v in (data or {}).items():
             if isinstance(v, dict):
-                _HOST_HEALTH[str(h)] = {"timeouts": int(v.get("timeouts") or 0), "paused": v.get("paused")}
+                _HOST_HEALTH[str(h)] = {"errors": int(v.get("errors") or 0), "pushback": int(v.get("pushback") or 0),
+                                        "paused": v.get("paused")}
 
 
 def _merge_headers(items) -> dict:
@@ -1038,9 +1180,13 @@ def http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
     if paused:
         f = Fetch(0, {}, b"", error=f"host paused for this run: {paused}")
     else:
-        f = _http_fetch(url, method, headers, data, timeout, allow_redirects, max_body, scope_check, passive_source)
-        if host:
-            _note_health(host, f)
+        waiting = _GATE.take(host) if host and not _cancelled() else None
+        if waiting:
+            f = Fetch(0, {}, b"", error=waiting)
+        else:
+            f = _http_fetch(url, method, headers, data, timeout, allow_redirects, max_body, scope_check, passive_source)
+            if host:
+                _note_health(host, f)
     if EVENTS:
         key = _CUR_STEP or "-"
         with _EVT_LOCK:
@@ -1367,12 +1513,14 @@ def step_profile_visual(ctx: Ctx) -> StepResult:
 
     httpx_bin = "httpx" if have("httpx") else ("httpx-toolkit" if have("httpx-toolkit") else None)
     if httpx_bin and alive:
-        cmd = [httpx_bin, "-silent", "-status-code", "-title", "-tech-detect", "-server", "-content-length"] \
+        cmd = [httpx_bin, "-silent", "-status-code", "-title", "-tech-detect", "-server", "-content-length", "-json"] \
             if httpx_bin == "httpx" else [httpx_bin]
         if ctx.args.rate_limit:
             cmd += ["-rl", str(ctx.args.rate_limit)]
         r = run_capture(cmd, timeout=ctx.tool_timeout(), input_text="\n".join(alive))
-        write_lines(ctx.path("subdomains", "httpx_profile.txt"), r.stdout.splitlines())
+        records, text = httpx_profile_lines(r.stdout)
+        write_lines(ctx.path("subdomains", "httpx_profile.json"), [json.dumps(x) for x in records])
+        write_lines(ctx.path("subdomains", "httpx_profile.txt"), text)
         notes.append("httpx-profile:ok" if r.ok else "httpx-profile:fail")
     else:
         notes.append("httpx-profile:skipped")
@@ -1385,6 +1533,108 @@ def step_profile_visual(ctx: Ctx) -> StepResult:
         notes.append("aquatone:skipped")
 
     return StepResult("profile-visual", "OK", time.time() - t0, detail=", ".join(notes))
+
+
+def httpx_profile_lines(stdout: str) -> tuple:
+    """httpx -json lines -> ([records], [text lines in the classic 'URL [status] [title] [tech] [server]
+    [length]' form the brain and the UI read]). Non-JSON lines (older httpx) are kept as text."""
+    records, text = [], []
+    for ln in stdout.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            rec = None
+        if not isinstance(rec, dict) or not rec.get("url"):
+            text.append(ln)
+            continue
+        tech = [str(t) for t in (rec.get("tech") or []) if t]
+        title = re.sub(r"[\[\]\r\n]", " ", str(rec.get("title") or "")).strip()
+        out = {"url": rec["url"], "status": rec.get("status_code") or rec.get("status-code"), "title": title,
+               "tech": tech, "server": rec.get("webserver") or "", "length": rec.get("content_length")}
+        records.append(out)
+        text.append(f"{out['url']} [{out['status'] or ''}] [{title}] [{','.join(tech)}] [{out['server']}] "
+                    f"[{out['length'] if out['length'] is not None else ''}]")
+    return records, text
+
+
+# ---- technology -> nuclei tags (step 13) ----
+NUCLEI_BASE_TAGS = ("exposure", "misconfig", "takeover")
+NUCLEI_EXCLUDE_TAGS = "intrusive,dos,fuzz"
+TECH_TAG_STOP = {"tech", "waf", "favicon"}
+
+
+def _templates_dir() -> Optional[Path]:
+    d = nuclei_templates_info().get("path")
+    return Path(d) if d else None
+
+
+def load_tag_stats(tpl: Optional[Path]) -> Optional[dict]:
+    """{tag: template count} from nuclei-templates' TEMPLATES-STATS.json (None if not found)."""
+    try:
+        data = json.loads((tpl / "TEMPLATES-STATS.json").read_text())
+        return {str(t["name"]).lower(): int(t["count"]) for t in data.get("tags", []) if t.get("name")}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def load_tech_mapping(tpl: Optional[Path]) -> dict:
+    """nuclei-templates' wappalyzer-mapping.yml ('tech: tag1,tag2' edge cases), read without a YAML library."""
+    out: dict = {}
+    if tpl is None:
+        return out
+    for cand in (tpl / "http" / "technologies" / "wappalyzer-mapping.yml", tpl / "helpers" / "wappalyzer-mapping.yml"):
+        try:
+            lines = cand.read_text().splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            ln = ln.split("#", 1)[0].strip()
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                tags = [t.strip().lower() for t in v.split(",") if t.strip()]
+                if k.strip() and tags:
+                    out[k.strip().lower()] = tags
+        break
+    return out
+
+
+def tech_to_tags(techs: list, mapping: dict, known: Optional[dict]) -> list:
+    """httpx/wappalyzer technology names -> nuclei tags that really exist: the mapping file first,
+    else the lower-cased name (spaces -> '-') and its words; versions, 'tech', 'waf', 'favicon' dropped."""
+    tags = set()
+    for t in techs:
+        name = str(t).split(":", 1)[0].strip().lower()
+        if not name:
+            continue
+        cands = mapping.get(name) or [name.replace(" ", "-")] + re.split(r"[\s/]+", name)
+        for c in cands:
+            c = c.strip()
+            if not c or c in TECH_TAG_STOP or re.fullmatch(r"[\d.]+", c):
+                continue
+            if known is not None and known.get(c, 0) > 0:
+                tags.add(c)
+    return sorted(tags)
+
+
+def host_tech_tags(ctx: "Ctx") -> dict:
+    """{url: {"tech": [...], "tags": [...], "templates": {tag: count}}} from the 04_visual JSON profile."""
+    tpl = _templates_dir()
+    known, mapping = load_tag_stats(tpl), load_tech_mapping(tpl)
+    out = {}
+    if known is None:
+        return out
+    for ln in read_lines(ctx.path("subdomains", "httpx_profile.json")):
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        tags = tech_to_tags(rec.get("tech") or [], mapping, known)
+        out[rec.get("url", "")] = {"tech": rec.get("tech") or [], "tags": tags,
+                                   "templates": {t: known.get(t, 0) for t in tags}}
+    return out
 
 
 def step_ports(ctx: Ctx) -> StepResult:
@@ -1437,7 +1687,35 @@ def step_ports(ctx: Ctx) -> StepResult:
     return StepResult("ports", "OK", time.time() - t0, detail=", ".join(notes))
 
 
-DIR_WORDLIST = "/usr/share/wordlists/dirbuster/directory-list-lowercase-2.3-medium.txt"
+# Where directory wordlists usually live. --wordlist / BUGBRO_WORDLIST win; then SecLists
+# (raft-medium-directories, then common) under the usual roots; then Kali's dirbuster list.
+SECLISTS_ROOTS = ("/usr/share/seclists", "/usr/share/SecLists", "/opt/homebrew/share/seclists",
+                  "/usr/local/share/seclists", "~/tools/wordlists/SecLists", "~/tools/wordlists/seclists",
+                  "~/tools/wordlists", "~/tools/SecLists", "~/SecLists")
+SECLISTS_FILES = ("Discovery/Web-Content/raft-medium-directories.txt", "Discovery/Web-Content/common.txt")
+KALI_DIRBUSTER = "/usr/share/wordlists/dirbuster/directory-list-lowercase-2.3-medium.txt"
+
+
+def find_wordlist(explicit: Optional[str] = None) -> tuple:
+    """(path or None, a sentence saying which wordlist was picked, or why none was)."""
+    for label, val in (("--wordlist", explicit), ("BUGBRO_WORDLIST", os.environ.get("BUGBRO_WORDLIST"))):
+        if val:
+            wp = Path(val).expanduser()
+            if wp.is_file():
+                return str(wp), f"wordlist from {label}: {wp}"
+            return None, f"{label} points to {wp}, which does not exist"
+    for rel in SECLISTS_FILES:
+        for root in SECLISTS_ROOTS:
+            base = Path(root).expanduser()
+            for cand in (base / rel, base / Path(rel).name):
+                if cand.is_file():
+                    return str(cand), f"wordlist: SecLists {Path(rel).name} at {cand}"
+    if Path(KALI_DIRBUSTER).is_file():
+        return KALI_DIRBUSTER, f"wordlist: Kali dirbuster list at {KALI_DIRBUSTER}"
+    return None, ("no directory wordlist found (looked for --wordlist, BUGBRO_WORDLIST, SecLists "
+                  "raft-medium-directories.txt / common.txt under " + ", ".join(SECLISTS_ROOTS[:4]) + ", ~/tools/wordlists, "
+                  "and Kali's dirbuster list). Install SecLists (brew install seclists / apt install seclists) "
+                  "or pass --wordlist")
 
 
 def step_dirs(ctx: Ctx) -> StepResult:
@@ -1452,16 +1730,17 @@ def step_dirs(ctx: Ctx) -> StepResult:
                           detail=f"{ctx.domain} is behind a WAF/CDN (04_visual profile); brute-forcing folders "
                                  f"there gets blocked and mostly measures the WAF")
 
-    wordlist = DIR_WORDLIST
-    if not Path(wordlist).exists():
-        return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail=f"wordlist missing: {wordlist}")
+    wordlist, which = find_wordlist(getattr(ctx.args, "wordlist", None))
+    if wordlist is None:
+        return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail=which)
 
     # Random-path baseline: on a catch-all host every made-up folder "exists", so lines
     # that look like the random path's answer are dropped instead of reported.
     base = http_fetch(f"https://{ctx.domain}/bugbro-baseline-{randstr(10)}", timeout=10, scope_check=ctx.traffic_ok)
     catch_all = 200 <= base.status < 300
-    r = run_capture(["feroxbuster", "-u", f"https://{ctx.domain}", "--silent", "-d", "6", "-w", wordlist],
-                     timeout=ctx.tool_timeout(3))
+    rate = tool_rate(ctx)
+    r = run_capture(["feroxbuster", "-u", f"https://{ctx.domain}", "--silent", "-d", "6", "-w", wordlist]
+                    + (["--rate-limit", str(max(1, int(rate)))] if rate else []), timeout=ctx.tool_timeout(3))
     lines = sorted(set(ln.strip() for ln in r.stdout.splitlines() if ln.strip()))
     dropped = 0
     if catch_all:
@@ -1475,7 +1754,7 @@ def step_dirs(ctx: Ctx) -> StepResult:
             kept.append(ln)
         lines = kept
     write_lines(ctx.path("directories.txt"), lines)
-    detail = f"catch-all host: {dropped} line(s) matching a random path's page dropped" if catch_all else ""
+    detail = which + (f"; catch-all host: {dropped} line(s) matching a random path's page dropped" if catch_all else "")
     if r.timed_out:
         return StepResult("dir-fuzz", "PARTIAL", time.time() - t0, count=len(lines),
                           detail=("timed out, partial results kept; " + detail).rstrip("; "))
@@ -1598,7 +1877,7 @@ def step_enrichment(ctx: Ctx) -> StepResult:
         return {}, []
 
     with make_pool(ctx.args.concurrency) as ex:
-        for res, found in ex.map(fetch_and_scan, sample):
+        for res, found in with_progress(ex.map(fetch_and_scan, sample), len(sample), "url"):
             for k, v in res.items():
                 secrets_hits.setdefault(k, []).extend(v)
             for name, item in found:
@@ -1768,7 +2047,7 @@ def step_fuzz_and_regex(ctx: Ctx) -> StepResult:
         return scan_secrets(text), _body_findings(u, f, text)
 
     with make_pool(ctx.args.concurrency) as ex:
-        for res, found in ex.map(fetch_scan, to_fetch):
+        for res, found in with_progress(ex.map(fetch_scan, to_fetch), len(to_fetch), "url"):
             for k, v in res.items():
                 deep_hits.setdefault(k, []).extend(v)
             for name, item in found:
@@ -1810,7 +2089,7 @@ def step_tierA(ctx: Ctx) -> StepResult:
         return None
 
     with make_pool(ctx.args.concurrency) as ex:
-        for res in ex.map(cors_check, cors_urls):
+        for res in with_progress(ex.map(cors_check, cors_urls), len(cors_urls), "cors url"):
             if res:
                 cors_findings.append(res)
     write_lines(ctx.path("cors_findings.txt"),
@@ -1900,7 +2179,7 @@ def step_tierA(ctx: Ctx) -> StepResult:
             return res
 
         with make_pool(ctx.args.concurrency) as ex:
-            for res in ex.map(probe_nosqli, targets):
+            for res in with_progress(ex.map(probe_nosqli, targets), len(targets), "nosql url"):
                 nosqli_notes += res
 
         trav_payload = "%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd"
@@ -1914,7 +2193,7 @@ def step_tierA(ctx: Ctx) -> StepResult:
             return f"[TRAV] {real} | len={len(body)}"
 
         with make_pool(ctx.args.concurrency) as ex:
-            trav_notes = list(ex.map(probe_trav, trav_targets))
+            trav_notes = list(with_progress(ex.map(probe_trav, trav_targets), len(trav_targets), "traversal url"))
         notes.append(f"nosqli:{len(nosqli_notes)} probes ({len(targets)}/{len(fuzz_in_scope)} targets)")
         notes.append(f"traversal:{sum(1 for n in trav_notes if 'HIT' in n)} hits / {len(trav_notes)} probes")
     write_lines(ctx.path("nosqli_signals.txt"), nosqli_notes)
@@ -1941,7 +2220,7 @@ def step_tierA(ctx: Ctx) -> StepResult:
         return None
 
     with make_pool(ctx.args.concurrency) as ex:
-        for res in ex.map(cache_diff, cache_targets):
+        for res in with_progress(ex.map(cache_diff, cache_targets), len(cache_targets), "cache url"):
             if res:
                 cache_anoms.append(res)
     write_lines(ctx.path("cache_anomalies.txt"), cache_anoms)
@@ -1972,7 +2251,7 @@ def _reflection_check(ctx: Ctx, fuzz_urls: list) -> list:
         return None
 
     with make_pool(ctx.args.concurrency) as ex:
-        return [x for x in ex.map(check, targets) if x]
+        return [x for x in with_progress(ex.map(check, targets), len(targets), "reflection url") if x]
 
 
 def step_deep_scanners(ctx: Ctx) -> StepResult:
@@ -2012,7 +2291,9 @@ def step_deep_scanners(ctx: Ctx) -> StepResult:
             # --mass/--only-poc/--ignore-min-length do not exist on current
             # dalfox ("file" mode already scans every line of the list;
             # --silence is the real flag for quiet output).
-            r = run_capture(["dalfox", "file", str(cand_file), "--silence"], timeout=ctx.tool_timeout(2))
+            rate = tool_rate(ctx)
+            r = run_capture(["dalfox", "file", str(cand_file), "--silence"]
+                            + (["--delay", str(max(1, int(1000 / rate)))] if rate else []), timeout=ctx.tool_timeout(2))
             write_lines(ctx.path("xss_dalfox.txt"), r.stdout.splitlines())
             notes.append("dalfox:ok" if r.ok else "dalfox:fail")
     else:
@@ -2055,7 +2336,9 @@ def step_deep_scanners(ctx: Ctx) -> StepResult:
             cand_file = ctx.path("sqli_candidates.txt")
             sqli_cand, _ = scope_filter(ctx, sqli_cand, traffic=True)  # sqlmap does its own DNS
             write_lines(cand_file, sqli_cand[: ctx.args.limit or len(sqli_cand)])
-            r = run_capture(["sqlmap", "-m", str(cand_file), "--batch", "--smart", "--level=1",
+            rate = tool_rate(ctx)
+            r = run_capture(["sqlmap", "-m", str(cand_file), "--batch", "--smart", "--level=1"]
+                            + ([f"--delay={round(1 / rate, 3)}"] if rate else []) + [
                               "--risk=1", "--timeout=10", "--output-dir", str(ctx.path("sqlmap_out", "x").parent)],
                              timeout=ctx.tool_timeout(3))
             notes.append("sqlmap:ok" if r.ok else "sqlmap:fail")
@@ -2178,8 +2461,22 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
         # today's time budget picks up at host 41 next time instead of
         # starting over (or being all-or-nothing).
         chunk_size = max(1, ctx.args.nuclei_chunk_size)
-        chunks = [hosts[i:i + chunk_size] for i in range(0, len(hosts), chunk_size)]
-        hosts_sig = _hosts_signature(hosts)
+        # Hosts with the same detected technology share one nuclei run with those extra tags
+        # (wordpress, nginx, tomcat, ...), so each host gets its tech's templates on top of
+        # exposure/misconfig/takeover. Chunks never mix tag sets.
+        tech = host_tech_tags(ctx)
+        groups: dict = {}
+        for h in hosts:
+            groups.setdefault(tuple((tech.get(h) or {}).get("tags") or []), []).append(h)
+        chunks = [(tags, groups[tags][i:i + chunk_size])
+                  for tags in sorted(groups) for i in range(0, len(groups[tags]), chunk_size)]
+        hosts_sig = _hosts_signature([",".join(t) + "|" + h for t, part in chunks for h in part])
+        if tech:
+            ctx.path("nuclei_tech_tags.json").write_text(json.dumps(tech, indent=2))
+            tagged = [f"{','.join(t)}({len(hs)})" for t, hs in sorted(groups.items()) if t]
+            notes.append("tech-tags:" + (" ".join(tagged) if tagged else "none matched"))
+        else:
+            notes.append("tech-tags:off (no httpx JSON profile or nuclei-templates stats)")
         state_file = ctx.path("nuclei_chunks_state.json")
         done_chunks = _load_chunk_state(state_file, hosts_sig)
         findings_file = ctx.path("nuclei_findings.txt")
@@ -2190,7 +2487,8 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
         chunk_fail = False
         stopped_early = False
 
-        for idx, chunk in enumerate(chunks):
+        chunk_t0 = time.time()
+        for idx, (chunk_tags, chunk) in enumerate(chunks):
             if idx in done_chunks:
                 continue
             remaining = step_deadline - time.time()
@@ -2204,7 +2502,8 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
             chunk_file = ctx.path(f".nuclei_chunk_{idx}.txt")
             write_lines(chunk_file, chunk)
             r = run_capture_tracked(
-                ["nuclei", "-l", str(chunk_file), "-tags", "exposure,misconfig,takeover",
+                ["nuclei", "-l", str(chunk_file), "-tags", ",".join(NUCLEI_BASE_TAGS + chunk_tags),
+                 "-etags", NUCLEI_EXCLUDE_TAGS,
                  "-rate-limit", str(min(ctx.args.nuclei_rate, ctx.args.rate_limit or ctx.args.nuclei_rate)), "-silent",
                  # Explicit, tighter than nuclei's own defaults (10s/1 retry/30
                  # errors) - bounds how long one slow/dead host can stall a
@@ -2228,6 +2527,7 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
             per_host_rate = max(per_host_rate, observed)
             _save_nuclei_rate(ctx, per_host_rate)
             done_chunks.add(idx)
+            emit_progress(len(done_chunks), len(chunks), "nuclei chunk", chunk_t0, force=True)
             _save_chunk_state(state_file, hosts_sig, done_chunks)
 
         # A chunk that timed out still has its partial output kept (never
@@ -2387,8 +2687,8 @@ def step_summary(ctx: Ctx) -> StepResult:
         "takeovers": len(takeovers),
         "out_of_scope_requests_blocked": ctx.out_of_scope_total,
     }
-    with _HEALTH_LOCK:
-        summary["hosts_paused"] = sum(1 for v in _HOST_HEALTH.values() if v.get("paused"))
+    summary["paused_hosts"] = paused_hosts()
+    summary["hosts_paused"] = len(summary["paused_hosts"])
     b = _brain_summary(ctx)
     if b is not None:
         summary["smart_findings"] = b.get("findings", 0)
@@ -2443,13 +2743,122 @@ STEPS: list[tuple[str, str, Callable[[Ctx], StepResult]]] = [
 # Checkpoint / resume
 # ============================================================================
 
-def is_done(ctx: Ctx, tag: str) -> bool:
-    return (ctx.ckpt_dir / f"{tag}.done").exists()
+# Files each step reads. A finished step's .done file stores a fingerprint of them (taken
+# when the step ended, so a step that updates its own input, like 08_enrich, still matches),
+# plus the mode, the scope, the tools that were installed and the options that change what
+# the step does. --resume re-runs a step when any of these changed since it finished.
+STEP_INPUTS: dict = {
+    "03_liveness": ["subdomains/cleaned_subdomains.txt"],
+    "04_visual": ["subdomains/cleaned_subdomains.txt", "subdomains/subdomains_alive.txt"],
+    "05_ports": ["subdomains/subdomains_alive.txt", "subdomains/httpx_profile.txt"],
+    "06_dirs": ["subdomains/httpx_profile.txt"],
+    "07_params": ["subdomains/subdomains_alive.txt"],
+    "08_enrich": ["subdomains/subdomains_alive.txt", "parameter_files/all_parameters.txt"],
+    "09_regex": ["parameter_files/all_parameters.txt"],
+    "10_tierA": ["parameter_files/all_parameters.txt", "fuzz.txt", "regex/secrets_hits.json"],
+    "11_deep": ["parameter_files/all_parameters.txt", "fuzz.txt", "subdomains/subdomains_alive.txt"],
+    "12_secretfinder": ["parameter_files/all_parameters.txt"],
+    "13_takeover": ["subdomains/subdomains_alive.txt", "subdomains/cleaned_subdomains.txt"],
+    "13b_brain": ["subdomains/httpx_profile.txt", "subdomains/subdomains_alive.txt", "directories.txt",
+                  "parameter_files/all_parameters.txt", "fuzz.txt", "regex/secrets_hits.json",
+                  "regex/body_findings.json", "secrets_grep/findings.json", "secrets_grep/body_findings.json",
+                  "jwt_tokens.txt", "graphql/notes.txt", "nuclei_findings.txt", "port_scanning/naabu.txt",
+                  "port_scanning/rustscan.txt"],
+}
+# Steps that do something different in quick and deep mode (the others ignore the mode).
+MODE_DEPENDENT = {"08_enrich", "11_deep", "12_secretfinder", "13_takeover", "13b_brain"}
+ALWAYS_RUN = {"14_summary"}  # cheap, and must reflect this invocation
+HEARTBEAT_SECS = 20
+CHECKPOINT_VERSION = 1
+
+
+def tool_present(name: str) -> bool:
+    if name in BIN_CANDIDATES:
+        return resolve_bin(name) is not None
+    if name == "httpx":
+        return have("httpx") or have("httpx-toolkit")
+    return have(name)
+
+
+def _scope_fingerprint(ctx: Ctx) -> str:
+    if ctx.guard is not None:
+        return ctx.guard.sha256
+    return hashlib.sha256(f"apex={ctx.domain};deny={','.join(sorted(ctx.deny))}".encode()).hexdigest()
+
+
+def _step_options(ctx: Ctx, tag: str) -> dict:
+    a = ctx.args
+    opts = {"limit": getattr(a, "limit", None)}
+    opts.update({
+        "06_dirs": lambda: {"wordlist": find_wordlist(getattr(a, "wordlist", None))[0]},
+        "08_enrich": lambda: {"katana": not a.no_katana},
+        "10_tierA": lambda: {"oast_root": a.oast_root, "fuzz_all": bool(getattr(a, "fuzz_all", False)),
+                             "cors_origin": a.cors_test_origin},
+        "11_deep": lambda: {"fuzz_all": bool(getattr(a, "fuzz_all", False))},
+        "13b_brain": lambda: {"brain": brain_tier(ctx), "budget": a.brain_budget},
+    }.get(tag, dict)())
+    return opts
+
+
+def step_fingerprint(ctx: Ctx, tag: str) -> dict:
+    h = hashlib.sha256()
+    for rel in STEP_INPUTS.get(tag, []):
+        h.update(rel.encode() + b"\0")
+        fp = ctx.workdir / rel
+        if fp.is_file():
+            with open(fp, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+        else:
+            h.update(b"<missing>")
+    return {"v": CHECKPOINT_VERSION, "inputs_sha": h.hexdigest()[:32],
+            "mode": ctx.mode if tag in MODE_DEPENDENT else "any",
+            "scope_sha256": _scope_fingerprint(ctx),
+            "tools_present": sorted(t for t in STEP_TOOLS.get(tag, []) if t not in ("bugbro", "crt.sh") and tool_present(t)),
+            "options": _step_options(ctx, tag)}
+
+
+def is_done(ctx: Ctx, tag: str, trust: bool = False) -> tuple:
+    """(done?, why). Only a step that finished OK and whose fingerprint still matches is done.
+    trust=True (--resume=trust) is the old behaviour: any .done file counts."""
+    path = ctx.ckpt_dir / f"{tag}.done"
+    if tag in ALWAYS_RUN:
+        return False, "always re-run"
+    if not path.exists():
+        return False, "it did not finish OK before"
+    if trust:
+        return True, "trusted (--resume=trust)"
+    try:
+        saved = json.loads(path.read_text() or "null")
+    except ValueError:
+        saved = None
+    if not isinstance(saved, dict) or saved.get("v") != CHECKPOINT_VERSION:
+        return False, "an old checkpoint without a fingerprint (use --resume=trust to keep it)"
+    now = step_fingerprint(ctx, tag)
+    why = []
+    if saved.get("mode") != now["mode"]:
+        why.append(f"mode was {saved.get('mode')}, now {now['mode']}")
+    if saved.get("scope_sha256") != now["scope_sha256"]:
+        why.append("the scope changed")
+    added = sorted(set(now["tools_present"]) - set(saved.get("tools_present") or []))
+    gone = sorted(set(saved.get("tools_present") or []) - set(now["tools_present"]))
+    if added:
+        why.append("newly installed: " + ", ".join(added))
+    if gone:
+        why.append("no longer installed: " + ", ".join(gone))
+    if saved.get("options") != now["options"]:
+        changed = sorted(k for k in set(now["options"]) | set(saved.get("options") or {})
+                         if (saved.get("options") or {}).get(k) != now["options"].get(k))
+        why.append("options changed: " + ", ".join(changed))
+    if saved.get("inputs_sha") != now["inputs_sha"]:
+        why.append("its input files changed")
+    return (not why), ("; ".join(why) or "unchanged since it finished")
 
 
 def mark_done(ctx: Ctx, tag: str) -> None:
     ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
-    (ctx.ckpt_dir / f"{tag}.done").touch()
+    rec = dict(step_fingerprint(ctx, tag), status="OK", finished=time.strftime("%Y-%m-%d %H:%M:%S"))
+    (ctx.ckpt_dir / f"{tag}.done").write_text(json.dumps(rec, indent=2))
 
 
 def reset_checkpoints(ctx: Ctx) -> None:
@@ -2458,16 +2867,37 @@ def reset_checkpoints(ctx: Ctx) -> None:
     ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
 
 
-def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], resume: bool, step_timeout: int) -> None:
+def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], resume, step_timeout: int) -> None:
+    """resume: False, True / "check" (re-run a step whose fingerprint changed) or "trust"."""
     global _CUR_STEP
-    if resume and is_done(ctx, tag):
-        log(f"[RESUME] skipping {tag} ({title_}) - already completed")
-        emit("step_end", tag=tag, title=title_, status="SKIP", secs=0, detail="already completed (resume)")
-        return
+    if resume:
+        done, why = is_done(ctx, tag, trust=resume == "trust")
+        if done:
+            log(f"[RESUME] skipping {tag} ({title_}) - already completed ({why})")
+            emit("step_end", tag=tag, title=title_, status="SKIP", secs=0, detail=f"already completed (resume: {why})")
+            return
+        if tag not in ALWAYS_RUN and ((ctx.ckpt_dir / f"{tag}.done").exists()
+                                      or (ctx.ckpt_dir / f"{tag}.inprogress").exists()):
+            log(f"[RESUME] re-running {tag} ({title_}): {why}")
+    ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
+    # A step that re-runs is not "done" until it finishes OK again, and the sentinel tells a
+    # later --resume that it was interrupted.
+    (ctx.ckpt_dir / f"{tag}.done").unlink(missing_ok=True)
+    inprog = ctx.ckpt_dir / f"{tag}.inprogress"
+    inprog.write_text(json.dumps({"started": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": os.getpid()}))
+    refresh_host_hints(ctx)
     title(title_)
     _CUR_STEP = tag
     emit("step_start", tag=tag, title=title_, tools=STEP_TOOLS.get(tag, []))
     t0 = time.time()
+    beat_stop = threading.Event()
+
+    def heartbeat() -> None:  # so a long step never looks frozen
+        while not beat_stop.wait(HEARTBEAT_SECS):
+            emit("progress", heartbeat=True, elapsed_s=int(time.time() - t0))
+            if not EVENTS:
+                log(f"{tag} still running ({int(time.time() - t0)}s)")
+    threading.Thread(target=heartbeat, daemon=True).start()
     try:
         result, timed_out = step_timeout_guard(fn, step_timeout, ctx)
         if timed_out:
@@ -2476,6 +2906,7 @@ def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], 
                                         f"partial output (if any) was kept, moving on")
     except Exception as e:  # noqa: BLE001 - a single step must never kill the run
         result = StepResult(title_, "FAIL", time.time() - t0, detail=f"unhandled exception: {e}")
+    beat_stop.set()
     ctx.record(result)
     ctx.results_by_tag[tag] = result
     emit("step_end", tag=tag, title=title_, status=result.status, secs=round(result.duration, 1),
@@ -2492,7 +2923,14 @@ def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], 
     # was built to prevent. A denylist here missed TIMEOUT once already;
     # listing the few statuses that truly mean "done" can't miss a new one.
     save_host_health(ctx)
-    if result.status in ("OK", "SKIP"):
+    try:
+        inprog.unlink()
+    except OSError:
+        pass
+    # Only OK means done. SKIP used to count too, so a "--mode quick" run followed by
+    # "--resume --mode deep" never ran 11/12/13 (they had SKIPped with "quick mode"), and a
+    # tool installed after the first run was never used. The fingerprint covers the rest.
+    if result.status == "OK" and tag not in ALWAYS_RUN:
         mark_done(ctx, tag)
 
 
@@ -2533,6 +2971,8 @@ def print_summary(ctx: Ctx) -> None:
         print(line)
     print_brain_decisions(ctx)
     print(f"{C.BOLD}{'-' * 70}{C.RESET}")
+    for h, why in sorted(paused_hosts().items()):
+        print(f"  {C.YELLOW}Paused host{C.RESET} {h}: {why}")
     print(f"  Total out-of-scope requests blocked: {C.CYAN}{ctx.out_of_scope_total}{C.RESET}")
     bad = sum(1 for r in ctx.results if r.status in BAD_STATES)
     print(f"  Steps failed/timed-out: {C.RED if bad else C.GREEN}{bad}{C.RESET} / {len(ctx.results)}")
@@ -2570,6 +3010,13 @@ def print_brain_decisions(ctx: Ctx, limit: int = 12) -> None:
         print(f"  {C.DIM}... {len(rows) - limit} more in {p.parent / 'decisions.md'}{C.RESET}")
 
 
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text()) if path.exists() else None
+    except ValueError:
+        return None
+
+
 def write_json_report(ctx: Ctx) -> None:
     """Persist step results keyed by their stable step tag, merged with
     whatever was already on disk, instead of overwriting report.json wholesale.
@@ -2599,6 +3046,10 @@ def write_json_report(ctx: Ctx) -> None:
         # counts drops seen in *this* invocation - is always the true
         # all-time total regardless of how many partial/resumed runs it took.
         "out_of_scope_blocked": len(read_lines(ctx.oos_file)),
+        "paused_hosts": paused_hosts(),
+        "nuclei_tech_tags": _read_json(ctx.path("nuclei_tech_tags.json")),
+        "tools": {t: {k: v for k, v in r.items() if k in ("status", "version", "path")}
+                  for t, r in (getattr(ctx, "tools", None) or {}).items()},
         "steps_by_tag": merged,
         "steps": ordered_steps,
     }
@@ -2609,6 +3060,194 @@ def write_json_report(ctx: Ctx) -> None:
 # ============================================================================
 # CLI
 # ============================================================================
+
+# ============================================================================
+# --doctor: preflight (tools, versions, httpx flavour, wordlist, templates, OAST)
+# ============================================================================
+
+# How to ask each tool for its version (ProjectDiscovery tools get -duc: no update check).
+VERSION_ARGS: dict = {
+    "nmap": [["--version"]], "nuclei": [["-version", "-duc"], ["-version"]],
+    "httpx": [["-version", "-duc"], ["-version"]], "subfinder": [["-version", "-duc"], ["-version"]],
+    "naabu": [["-version", "-duc"], ["-version"]], "katana": [["-version", "-duc"], ["-version"]],
+    "dalfox": [["version"]], "feroxbuster": [["--version"]], "sqlmap": [["--version"]],
+    "rustscan": [["--version"]], "findomain": [["--version"]], "puredns": [["--version"]],
+    "waymore": [["--version"]], "aquatone": [["-version"]], "gau": [["--version"]],
+}
+_VERSION_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)?)")
+
+
+def _quick(cmd: list, timeout: int = 8) -> str:
+    """stdout+stderr of a short local command ('' on any problem). Never reads stdin."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return strip_ansi((r.stdout or "") + "\n" + (r.stderr or ""))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
+def _tool_path(name: str) -> Optional[str]:
+    if name in BIN_CANDIDATES:
+        b = resolve_bin(name)
+        return shutil.which(b) if b else None
+    if name == "httpx":
+        return shutil.which("httpx") or shutil.which("httpx-toolkit")
+    return shutil.which(name)
+
+
+def _tool_version(name: str, path: str) -> Optional[str]:
+    for extra in VERSION_ARGS.get(name, []):
+        m = _VERSION_RE.search(_quick([path] + extra))
+        if m:
+            return m.group(1)
+    return None
+
+
+def all_step_tools() -> list:
+    return sorted({t for ts in STEP_TOOLS.values() for t in ts if t not in ("bugbro", "crt.sh")})
+
+
+def tool_inventory(tools: Optional[list] = None, versions: bool = True) -> dict:
+    """{tool: {"status": OK|MISSING, "path", "version"}} from the local PATH (fast, parallel)."""
+    tools = tools or all_step_tools()
+    out = {t: {"status": "MISSING", "path": None, "version": None} for t in tools}
+    found = {t: _tool_path(t) for t in tools}
+
+    def one(t):
+        return t, (_tool_version(t, found[t]) if versions else None)
+    with cf.ThreadPoolExecutor(max_workers=8) as ex:
+        for t, ver in ex.map(one, [t for t in tools if found[t]]):
+            out[t] = {"status": "OK", "path": found[t], "version": ver}
+    return out
+
+
+def vaptools_cmd() -> Optional[list]:
+    exe = shutil.which("vaptools")
+    if exe:
+        return [exe]
+    env = os.environ.get("VAPTOOLS")
+    if env and Path(env).expanduser().is_file():
+        pth = str(Path(env).expanduser())
+        return [sys.executable, pth] if pth.endswith(".py") else [pth]
+    return None
+
+
+def vaptools_inventory(tools: list) -> Optional[dict]:
+    """Vaptools' read-only audit (--check --json --only ...), mapped to Bugbro's tool names.
+    Vaptools 2.1+ also reports OUTDATED (for example dalfox v1, getJS v1) and BROKEN."""
+    cmd = vaptools_cmd()
+    if not cmd:
+        return None
+    raw = _quick(cmd + ["--check", "--json", "--no-color", "--only", ",".join(tools)], timeout=300)
+    start = raw.find("{")
+    try:
+        data = json.loads(raw[start:raw.rfind("}") + 1]) if start >= 0 else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("summary"), list):
+        return None
+    rows = {}
+    for r in data["summary"]:
+        if isinstance(r, dict):
+            name = str(r.get("tool", "")).lower()
+            rows[name[:-3] if name.endswith(".py") else name] = r
+    out = {}
+    for t in tools:
+        r = rows.get(t.lower()) or rows.get(t.lower() + ".py")
+        if r and r.get("status") != "SKIP":
+            out[t] = {"status": r.get("status"), "path": r.get("path"), "version": r.get("version"),
+                      "note": r.get("note") or ""}
+        else:
+            out[t] = {"status": "MISSING", "path": None, "version": None, "note": "not reported by vaptools"}
+    return out
+
+
+def httpx_flavour() -> tuple:
+    """("projectdiscovery" | "python" | "missing" | "unknown", explanation)."""
+    if have("httpx-toolkit") and not have("httpx"):
+        return "projectdiscovery", "httpx-toolkit (ProjectDiscovery's httpx, Kali name)"
+    if not have("httpx"):
+        return "missing", "httpx is not installed (03_liveness falls back to a slower built-in check)"
+    out = _quick(["httpx", "-h"])
+    if "tech-detect" in out or "projectdiscovery" in out.lower():
+        return "projectdiscovery", f"{shutil.which('httpx')} is ProjectDiscovery's httpx"
+    if "Usage: httpx" in out or "HTTP client" in out or "--http2" in out:
+        return "python", (f"{shutil.which('httpx')} is the Python 'httpx' HTTP client CLI, not ProjectDiscovery's "
+                          "httpx. Steps 03/04 need ProjectDiscovery's (go install github.com/projectdiscovery/httpx/"
+                          "cmd/httpx@latest, or run Vaptools), and it must come first in PATH")
+    return "unknown", f"could not tell which httpx {shutil.which('httpx')} is"
+
+
+def nuclei_templates_info() -> dict:
+    cands = [os.environ.get("NUCLEI_TEMPLATES")]
+    cfg = Path("~/.config/nuclei/.templates-config.json").expanduser()
+    try:
+        cands.append(json.loads(cfg.read_text()).get("nuclei-templates-directory"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    cands += [str(Path("~/nuclei-templates").expanduser()), str(Path("~/.local/nuclei-templates").expanduser())]
+    for d in cands:
+        if d and Path(d).is_dir():
+            marks = [Path(d)] + [Path(d) / n for n in ("templates-checksum.txt", ".version", "TEMPLATES-STATS.json")]
+            newest = max(m.stat().st_mtime for m in marks if m.exists())
+            return {"path": d, "age_days": int((time.time() - newest) // 86400)}
+    return {"path": None, "age_days": None}
+
+
+def run_doctor(args: argparse.Namespace) -> int:
+    tools = all_step_tools()
+    via = "vaptools"
+    inv = vaptools_inventory(tools)
+    if inv is None:
+        via, inv = "PATH", tool_inventory(tools)
+    flav, flav_why = httpx_flavour()
+    wl, wl_why = find_wordlist(getattr(args, "wordlist", None))
+    tpl = nuclei_templates_info()
+    problems, hints = [], []
+    if flav == "python":
+        problems.append(flav_why)
+    for t, r in sorted(inv.items()):
+        if r["status"] in ("BROKEN", "FAILED"):
+            problems.append(f"{t}: {r['status']} {r.get('note', '')}".strip())
+        elif r["status"] in ("OUTDATED", "WARN"):
+            hints.append(f"{t}: {r['status']} {r.get('note', '')}".strip())
+    missing = [t for t, r in sorted(inv.items()) if r["status"] in ("MISSING", "NOTFOUND")]
+    if missing:
+        hints.append(f"{len(missing)} tool(s) missing, their parts of the scan are skipped: {', '.join(missing)} "
+                     f"(Vaptools installs them: python3 vaptools.py --profile bugbro)")
+    dal = inv.get("dalfox") or {}
+    if str(dal.get("version") or "").startswith("1."):
+        hints.append("dalfox v1 found: it works with Bugbro's 'dalfox file <f> --silence', but v2 finds more")
+    if wl is None:
+        hints.append(wl_why)
+    if tpl["path"] is None and (inv.get("nuclei") or {}).get("status") == "OK":
+        hints.append("nuclei-templates not found: run 'nuclei -update-templates'")
+    elif tpl["age_days"] is not None and tpl["age_days"] > 14:
+        hints.append(f"nuclei-templates are {tpl['age_days']} days old: run 'nuclei -update-templates'")
+    if not args.oast_root:
+        hints.append("no --oast-root: SSRF callbacks in 10_tierA are off (use your own interactsh server for client work)")
+    report = {"python": sys.version.split()[0], "tools_checked_via": via, "tools": inv,
+              "httpx": {"flavour": flav, "detail": flav_why}, "wordlist": {"path": wl, "detail": wl_why},
+              "nuclei_templates": tpl, "oast_root": args.oast_root or None, "problems": problems, "hints": hints}
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"{C.BOLD}Bugbro doctor{C.RESET}  (Python {report['python']}, tools checked via {via})")
+        for t, r in sorted(inv.items()):
+            col = C.GREEN if r["status"] == "OK" else (C.YELLOW if r["status"] in ("OUTDATED", "WARN", "MISSING") else C.RED)
+            print(f"  {col}{r['status']:<9}{C.RESET} {t:<14} {r.get('version') or '':<12} {r.get('path') or ''}")
+        print(f"  httpx:     {flav_why}")
+        print(f"  wordlist:  {wl_why}")
+        print(f"  templates: " + (f"{tpl['path']} ({tpl['age_days']} days old)" if tpl["path"] else "not found"))
+        print(f"  OAST root: {args.oast_root or 'not set'}")
+        for pr in problems:
+            err(pr)
+        for h in hints:
+            warn(h)
+        if not problems:
+            ok("ready" + (" (see the hints above)" if hints else ""))
+    return 1 if problems else 0
+
 
 def _positive_int(v: str) -> int:
     """argparse type for flags where 0/negative is a footgun. In particular
@@ -2625,10 +3264,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bugscan.py",
         description="Scope-safe, crash-resistant recon orchestrator (Python rewrite of bug.sh).")
-    p.add_argument("target", help="domain, or a file containing one domain per line")
+    p.add_argument("target", nargs="?", help="domain, or a file containing one domain per line")
+    p.add_argument("--doctor", action="store_true",
+                   help="check the setup and exit: tools and versions (through Vaptools when installed), "
+                        "ProjectDiscovery httpx vs the Python httpx CLI, wordlist, nuclei-templates age, OAST root")
     p.add_argument("--mode", choices=["quick", "deep"], default="deep")
     p.add_argument("--workdir", default=None, help="explicit output directory (default: ./<sanitized-domain>)")
-    p.add_argument("--resume", action="store_true", help="skip steps already marked done in .recon_state")
+    p.add_argument("--resume", action="store_true",
+                   help="continue in the same folder: skip steps that finished OK and whose inputs, mode, scope, "
+                        "installed tools and options are unchanged; re-run the rest. --resume=trust skips every "
+                        "step with a checkpoint, like older versions")
+    p.add_argument("--resume-trust", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--fresh", action="store_true", help="wipe checkpoints and start over")
     p.add_argument("--yes", "-y", action="store_true", help="non-interactive (assume yes)")
     p.add_argument("--json", action="store_true", help="only print the final JSON report, no colored UI")
@@ -2678,6 +3324,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="highest tier the smart follow-ups (step 13b_brain) may use: off, notes (no requests), "
                         "light (GET only) or active (may POST, e.g. GraphQL introspection). Default: active in "
                         "deep mode, light in quick mode")
+    p.add_argument("--wordlist", default=None,
+                   help="directory wordlist for 06_dirs (default: BUGBRO_WORDLIST, then SecLists "
+                        "raft-medium-directories.txt / common.txt, then Kali's dirbuster list)")
+    p.add_argument("--host-rate-limit", type=float, default=10.0,
+                   help="most requests per second Bugbro itself sends to one host (default 10; 0 = no limit). "
+                        "Hosts that answered 403/429 or sit behind a WAF/CDN get half")
+    p.add_argument("--max-host-errors", type=_positive_int, default=5,
+                   help="pause a host for the rest of the run after this many network errors in a row (default 5)")
     p.add_argument("--fuzz-all", action="store_true",
                    help="send every probe (SSRF, NoSQLi, traversal, open redirect) to every parameter, instead "
                         "of routing each probe to parameters whose name suggests that bug")
@@ -2719,13 +3373,13 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
         log(f"scope file: {ctx.guard.source} (sha256 {ctx.guard.sha256[:12]})")
     ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    resume = args.resume
+    resume = "trust" if getattr(args, "resume_trust", False) else ("check" if args.resume else False)
     if args.fresh:
         reset_checkpoints(ctx)
         resume = False
     elif not args.resume and any(ctx.ckpt_dir.glob("*.done")) and not args.yes:
         ans = input(f"Found previous checkpoints in {ctx.ckpt_dir}. Resume? (Y/n): ").strip().lower()
-        resume = ans != "n"
+        resume = "check" if ans != "n" else False
         if not resume:
             reset_checkpoints(ctx)
 
@@ -2733,19 +3387,27 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
     global _RUN_WORKDIR, _HTTP_SEEN
     _RUN_WORKDIR = workdir
     _HTTP_SEEN = {}
-    with _HEALTH_LOCK:
-        _HOST_HEALTH.clear()
+    reset_host_state()
+    interrupted = sorted(p.stem for p in ctx.ckpt_dir.glob("*.inprogress"))
     if resume:
         load_host_health(ctx)
+        if interrupted:
+            log(f"[RESUME] resuming {len(interrupted)} interrupted step(s): {', '.join(interrupted)}")
+    for stale in ctx.ckpt_dir.glob("*.inprogress"):
+        stale.unlink()
     planned = [t for t, _, _ in STEPS if not only or t in only or t == "14_summary"]
     emit("run_start", domain=domain, mode=args.mode, workdir=str(workdir.resolve()),
          scope=(ctx.guard.source if ctx.guard else f"{domain} and its subdomains"),
          scope_sha256=(ctx.guard.sha256 if ctx.guard else None),
          exclude=ctx.deny, rate_limit=getattr(args, "rate_limit", None), crawler=not args.no_katana,
+         resume=resume or None, interrupted=interrupted if resume else [],
          steps=[{"tag": t, "title": ti, "tools": STEP_TOOLS.get(t, [])} for t, ti, _ in STEPS if t in planned])
 
     if not args.json:
         print(f"{C.BOLD}bugscan.py{C.RESET} - domain={domain} mode={args.mode} workdir={workdir}")
+    inventory: dict = {}
+    inv_thread = threading.Thread(target=lambda: inventory.update(tool_inventory()), daemon=True)
+    inv_thread.start()
 
     for tag, title_, fn in STEPS:
         if only and tag not in only:
@@ -2781,6 +3443,8 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
         run_stage(ctx, "14_summary", "Chain hints & summary", step_summary, resume=False,
                   step_timeout=args.step_timeout)
 
+    inv_thread.join(timeout=30)
+    ctx.tools = dict(inventory)
     write_json_report(ctx)
     rc = 1 if any(r.status in BAD_STATES for r in ctx.results) else 0
     emit("run_end", rc=rc, workdir=str(workdir.resolve()), report=str(ctx.path("report.json").resolve()),
@@ -2794,14 +3458,32 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
     return 1 if any(r.status in BAD_STATES for r in ctx.results) else 0
 
 
-def main() -> int:
+def normalize_argv(argv: list) -> list:
+    """--resume=trust / --resume=check spelled with '=' (argparse can't take an optional value
+    on a flag before the positional target without swallowing the target)."""
+    out = []
+    for a in argv:
+        if a == "--resume=trust":
+            out += ["--resume", "--resume-trust"]
+        elif a == "--resume=check":
+            out.append("--resume")
+        else:
+            out.append(a)
+    return out
+
+
+def main(argv: Optional[list] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_argv(sys.argv[1:] if argv is None else argv))
     global NO_COLOR, EVENTS, SHOW_COMMANDS
     if args.no_color:
         NO_COLOR = True
     EVENTS = bool(args.events)
     SHOW_COMMANDS = not args.json
+    if args.doctor:
+        return run_doctor(args)
+    if not args.target:
+        parser.error("the following arguments are required: target (or use --doctor)")
 
     target = args.target
     if Path(target).is_file():

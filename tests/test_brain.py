@@ -916,11 +916,11 @@ class LiveBase(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.site = LiveSite()
         self.lookups = []
+        bugbro.reset_host_state()
 
     def tearDown(self):
         self.bugbro.set_pin_guard(None)
-        with self.bugbro._HEALTH_LOCK:
-            self.bugbro._HOST_HEALTH.clear()
+        self.bugbro.reset_host_state()
         self.site.close()
         self.td.cleanup()
 
@@ -1182,21 +1182,37 @@ class PipelineStep(LiveBase):
 
 
 class CircuitBreaker(LiveBase):
-    def test_429_pauses_the_host_for_the_run(self):
+    def test_retry_after_is_honoured_then_a_second_429_pauses(self):
         self.ctx()
         h = "api.example.com"
-        self.site.routes = {(h, "GET", "/x"): (429, [("Retry-After", "60")], "slow down")}
+        self.site.routes = {(h, "GET", "/x"): (429, [("Retry-After", "1")], "slow down")}
         f1 = self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)
-        f2 = self.bugbro.http_fetch(self.o("api") + "/y", timeout=5)
+        f2 = self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)
         self.assertEqual(f1.status, 429)
-        self.assertIn("host paused for this run: HTTP 429, Retry-After 60", f2.error)
+        self.assertIn("cooling down after Retry-After", f2.error)  # not sent during the cool-down
         self.assertEqual(len(self.site.hits), 1)
+        self.assertIsNone(self.bugbro.host_paused(h))
+        time.sleep(1.1)
+        self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)   # sent again after Retry-After...
+        self.assertEqual(len(self.site.hits), 2)
+        self.assertIn("(again)", self.bugbro.host_paused(h))     # ...and a second 429 pauses for the run
+        self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)
+        self.assertEqual(len(self.site.hits), 2)
 
-    def test_503_with_retry_after_and_timeouts(self):
+    def test_long_retry_after_and_503(self):
         self.ctx()
-        self.site.routes = {("app.example.com", "GET", "/"): (503, [("Retry-After", "5")], "busy")}
+        self.site.routes = {("app.example.com", "GET", "/"): (503, [("Retry-After", "3600")], "busy"),
+                            ("blog.example.com", "GET", "/"): (503, [("Retry-After", "5")], "busy")}
         self.bugbro.http_fetch(self.o("app") + "/", timeout=5)
-        self.assertTrue(self.bugbro.host_paused("app.example.com"))
+        self.assertEqual(self.bugbro.host_paused("app.example.com"), "HTTP 503, Retry-After 3600")
+        self.bugbro.http_fetch(self.o("blog") + "/", timeout=5)
+        self.assertIsNone(self.bugbro.host_paused("blog.example.com"))  # a short Retry-After: cool-down only
+        self.assertEqual(self.bugbro._retry_after_seconds("120"), 120)
+        self.assertEqual(self.bugbro._retry_after_seconds(None), self.bugbro.DEFAULT_COOLDOWN)
+        self.assertGreater(self.bugbro._retry_after_seconds("Wed, 21 Oct 2099 07:28:00 GMT"), 300)
+
+    def test_network_errors_in_a_row_pause_the_host(self):
+        self.ctx("--max-host-errors", "3")
 
         def slow(headers):
             time.sleep(0.6)
@@ -1204,10 +1220,11 @@ class CircuitBreaker(LiveBase):
         self.site.routes[("blog.example.com", "GET", "/slow")] = slow
         for _ in range(3):
             self.bugbro.http_fetch(self.o("blog") + "/slow", timeout=0.2)
-        self.assertEqual(self.bugbro.host_paused("blog.example.com"), "3 timeouts in a row")
+        self.assertIn("3 network errors in a row", self.bugbro.host_paused("blog.example.com"))
         n = len(self.site.hits)
         self.bugbro.http_fetch(self.o("blog") + "/slow", timeout=0.2)
         self.assertEqual(len(self.site.hits), n)
+        self.assertIn("blog.example.com", self.bugbro.paused_hosts())
 
     def test_repeated_headers_are_kept(self):
         self.ctx()
@@ -1318,16 +1335,16 @@ class StepHooks(LiveBase):
         out = ("200      GET       10l       20w     1000c https://example.com/aaa\n"
                "200      GET       10l       20w     1004c https://example.com/bbb\n"
                "200      GET       40l       90w     5321c https://example.com/admin\n")
-        orig = (self.bugbro.have, self.bugbro.run_capture, self.bugbro.http_fetch, self.bugbro.DIR_WORDLIST)
+        orig = (self.bugbro.have, self.bugbro.run_capture, self.bugbro.http_fetch)
         self.bugbro.have = lambda tool: tool == "feroxbuster"
         self.bugbro.run_capture = lambda cmd, **kw: self.bugbro.RunResult(cmd[0], 0, out, "", 0, False)
         self.bugbro.http_fetch = lambda *a, **k: self.bugbro.Fetch(200, {}, b"x" * 1000)
-        self.bugbro.DIR_WORDLIST = str(wl)
+        ctx.args.wordlist = str(wl)
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 r = self.bugbro.step_dirs(ctx)
         finally:
-            self.bugbro.have, self.bugbro.run_capture, self.bugbro.http_fetch, self.bugbro.DIR_WORDLIST = orig
+            self.bugbro.have, self.bugbro.run_capture, self.bugbro.http_fetch = orig
         self.assertEqual((ctx.workdir / "directories.txt").read_text().split()[-1], "https://example.com/admin")
         self.assertIn("2 line(s) matching a random path's page dropped", r.detail)
 
