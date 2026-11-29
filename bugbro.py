@@ -964,13 +964,83 @@ class Fetch:
 PASSIVE_SOURCES = {"crt.sh"}
 
 
+# Host-health circuit breaker for every request Bugbro makes itself: a host that
+# answers 429, sends Retry-After (429/503) or times out PAUSE_AFTER_TIMEOUTS times in a
+# row is paused for the rest of the run. Later requests to it return at once with an
+# error instead of piling more load on a host that is already pushing back.
+PAUSE_AFTER_TIMEOUTS = 3
+_HOST_HEALTH: dict = {}
+_HEALTH_LOCK = threading.Lock()
+
+
+def host_paused(host: str) -> Optional[str]:
+    with _HEALTH_LOCK:
+        return (_HOST_HEALTH.get(host) or {}).get("paused")
+
+
+def _note_health(host: str, f: "Fetch") -> None:
+    ra = next((str(v) for k, v in (f.headers or {}).items() if str(k).lower() == "retry-after"), None)
+    newly = None
+    with _HEALTH_LOCK:
+        h = _HOST_HEALTH.setdefault(host, {"timeouts": 0, "paused": None})
+        if h["paused"]:
+            return
+        if f.status == 429 or (ra and f.status in (429, 503)):
+            h["paused"] = newly = f"HTTP {f.status}" + (f", Retry-After {ra[:20]}" if ra else "")
+        elif f.status == 0 and f.error and "timed out" in f.error.lower():
+            h["timeouts"] += 1
+            if h["timeouts"] >= PAUSE_AFTER_TIMEOUTS:
+                h["paused"] = newly = f"{PAUSE_AFTER_TIMEOUTS} timeouts in a row"
+        elif f.status:
+            h["timeouts"] = 0
+    if newly:
+        emit("host_paused", host=host, reason=newly)
+        if not EVENTS:
+            warn(f"{host}: paused for the rest of this run ({newly})")
+
+
+def save_host_health(ctx: "Ctx") -> None:
+    with _HEALTH_LOCK:
+        data = {h: v for h, v in _HOST_HEALTH.items() if v.get("paused") or v.get("timeouts")}
+    if data:
+        ctx.path("host_health.json").write_text(json.dumps(data, indent=2))
+
+
+def load_host_health(ctx: "Ctx") -> None:
+    p = ctx.path("host_health.json")
+    try:
+        data = json.loads(p.read_text()) if p.exists() else {}
+    except ValueError:
+        data = {}
+    with _HEALTH_LOCK:
+        for h, v in (data or {}).items():
+            if isinstance(v, dict):
+                _HOST_HEALTH[str(h)] = {"timeouts": int(v.get("timeouts") or 0), "paused": v.get("paused")}
+
+
+def _merge_headers(items) -> dict:
+    """Keep every value of a repeated header (WWW-Authenticate: Negotiate + NTLM), joined
+    with ', ', instead of only the last one."""
+    out: dict = {}
+    for k, v in items:
+        out[k] = f"{out[k]}, {v}" if k in out else v
+    return out
+
+
 def http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
                 data: Optional[bytes] = None, timeout: int = 10,
                 allow_redirects: bool = False, max_body: int = 2_000_000,
                 scope_check: Optional[Callable[[str], bool]] = None,
                 passive_source: bool = False) -> Fetch:
     t0 = time.time()
-    f = _http_fetch(url, method, headers, data, timeout, allow_redirects, max_body, scope_check, passive_source)
+    host = host_of(url) if isinstance(url, str) and not passive_source and "://" in url else ""
+    paused = host_paused(host) if host else None
+    if paused:
+        f = Fetch(0, {}, b"", error=f"host paused for this run: {paused}")
+    else:
+        f = _http_fetch(url, method, headers, data, timeout, allow_redirects, max_body, scope_check, passive_source)
+        if host:
+            _note_health(host, f)
     if EVENTS:
         key = _CUR_STEP or "-"
         with _EVT_LOCK:
@@ -1020,13 +1090,13 @@ def _http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
     try:
         resp = opener.open(req, timeout=timeout)
         body = resp.read(max_body)
-        return Fetch(resp.status, dict(resp.headers.items()), body)
+        return Fetch(resp.status, _merge_headers(resp.headers.items()), body)
     except urllib.error.HTTPError as e:
         try:
             body = e.read(max_body)
         except Exception:
             body = b""
-        return Fetch(e.code, dict((e.headers or {}).items()), body)
+        return Fetch(e.code, _merge_headers((e.headers or {}).items()), body)
     except Exception as e:
         return Fetch(0, {}, b"", error=str(e))
 
@@ -1326,9 +1396,18 @@ def step_ports(ctx: Ctx) -> StepResult:
     # further down the parameter pipeline, makes naabu reject every target).
     alive_hosts = sorted({host_of(u) for u in read_lines(alive_file)}) if alive_file.exists() else []
     alive_hosts, _ = scope_filter(ctx, alive_hosts, traffic=True)
-    hosts_file = ctx.path("subdomains", "alive_hosts.txt")
-    write_lines(hosts_file, alive_hosts)
-    if have("naabu") and alive_hosts:
+    write_lines(ctx.path("subdomains", "alive_hosts.txt"), alive_hosts)
+    # Hosts behind a WAF/CDN (from the 04_visual profile) stay on the 80/443 that liveness
+    # already found: a 1000-port scan of a CDN edge finds the CDN, not the target, and
+    # gets the scanner blocked.
+    tags = brain.collect_host_tags(ctx.workdir)
+    waf = [h for h in alive_hosts if "waf" in tags.get(h, set())]
+    scan_hosts = [h for h in alive_hosts if h not in waf]
+    if waf:
+        notes.append(f"waf/cdn:{len(waf)} host(s) kept to 80/443")
+    hosts_file = ctx.path("port_scanning", "naabu_targets.txt")
+    write_lines(hosts_file, scan_hosts)
+    if have("naabu") and scan_hosts:
         r = run_capture(["naabu", "-list", str(hosts_file), "-top-ports", "1000", "-silent",
                           "-c", str(ctx.args.naabu_concurrency)]
                          # port probes are single small packets: allow 20x the HTTP rate
@@ -1342,6 +1421,8 @@ def step_ports(ctx: Ctx) -> StepResult:
 
     if have("rustscan") and not ctx.traffic_ok(ctx.domain):
         notes.append("rustscan:skipped (apex not in scope)")
+    elif have("rustscan") and "waf" in tags.get(ctx.domain, set()):
+        notes.append("rustscan:skipped (apex is behind a WAF/CDN)")
     elif have("rustscan"):
         r = run_capture(["rustscan", "-a", ctx.domain, "--ulimit", "5000"], timeout=ctx.tool_timeout(2))
         # rustscan's startup banner is ASCII art + links with no stable text
@@ -1356,6 +1437,9 @@ def step_ports(ctx: Ctx) -> StepResult:
     return StepResult("ports", "OK", time.time() - t0, detail=", ".join(notes))
 
 
+DIR_WORDLIST = "/usr/share/wordlists/dirbuster/directory-list-lowercase-2.3-medium.txt"
+
+
 def step_dirs(ctx: Ctx) -> StepResult:
     t0 = time.time()
     if not have("feroxbuster"):
@@ -1363,17 +1447,39 @@ def step_dirs(ctx: Ctx) -> StepResult:
     if not ctx.traffic_ok(ctx.domain):
         return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail=f"{ctx.domain} itself is not in scope")
 
-    wordlist = "/usr/share/wordlists/dirbuster/directory-list-lowercase-2.3-medium.txt"
+    if "waf" in brain.collect_host_tags(ctx.workdir).get(ctx.domain, set()):
+        return StepResult("dir-fuzz", "SKIP", time.time() - t0,
+                          detail=f"{ctx.domain} is behind a WAF/CDN (04_visual profile); brute-forcing folders "
+                                 f"there gets blocked and mostly measures the WAF")
+
+    wordlist = DIR_WORDLIST
     if not Path(wordlist).exists():
         return StepResult("dir-fuzz", "SKIP", time.time() - t0, detail=f"wordlist missing: {wordlist}")
 
+    # Random-path baseline: on a catch-all host every made-up folder "exists", so lines
+    # that look like the random path's answer are dropped instead of reported.
+    base = http_fetch(f"https://{ctx.domain}/bugbro-baseline-{randstr(10)}", timeout=10, scope_check=ctx.traffic_ok)
+    catch_all = 200 <= base.status < 300
     r = run_capture(["feroxbuster", "-u", f"https://{ctx.domain}", "--silent", "-d", "6", "-w", wordlist],
                      timeout=ctx.tool_timeout(3))
     lines = sorted(set(ln.strip() for ln in r.stdout.splitlines() if ln.strip()))
+    dropped = 0
+    if catch_all:
+        blen = len(base.body or b"")
+        kept = []
+        for ln in lines:
+            m = re.match(r"^(\d{3})\s+\S+\s+\S+\s+\S+\s+(\d+)c\s", ln)
+            if m and int(m.group(1)) == base.status and abs(int(m.group(2)) - blen) <= max(16, blen // 100):
+                dropped += 1
+                continue
+            kept.append(ln)
+        lines = kept
     write_lines(ctx.path("directories.txt"), lines)
+    detail = f"catch-all host: {dropped} line(s) matching a random path's page dropped" if catch_all else ""
     if r.timed_out:
-        return StepResult("dir-fuzz", "PARTIAL", time.time() - t0, count=len(lines), detail="timed out, partial results kept")
-    return StepResult("dir-fuzz", "OK", time.time() - t0, count=len(lines))
+        return StepResult("dir-fuzz", "PARTIAL", time.time() - t0, count=len(lines),
+                          detail=("timed out, partial results kept; " + detail).rstrip("; "))
+    return StepResult("dir-fuzz", "OK", time.time() - t0, count=len(lines), detail=detail)
 
 
 def step_params(ctx: Ctx) -> StepResult:
@@ -1458,6 +1564,15 @@ def _fetch_openapi_swagger(ctx: Ctx) -> list[str]:
     return clean_urls(urls)
 
 
+def _body_findings(url: str, f: Fetch, text: str) -> list:
+    """Listings, stack traces and serialized objects in a 2xx body: [(name, {url, detail, links})]."""
+    if not (200 <= f.status < 300):
+        return []
+    found, links = brain.scan_body(text, url)
+    return [(name, {"url": url, "detail": detail, **({"links": links[:100]} if name == "dir_listing" else {})})
+            for name, detail in found]
+
+
 def step_enrichment(ctx: Ctx) -> StepResult:
     t0 = time.time()
     params_file = ctx.path("parameter_files", "all_parameters.txt")
@@ -1473,20 +1588,25 @@ def step_enrichment(ctx: Ctx) -> StepResult:
     # light secrets sweep over whatever is already collected, scope-safe
     sample = sorted(all_params)[: ctx.args.limit] if ctx.args.limit else sorted(all_params)
     secrets_hits: dict[str, list[str]] = {}
+    body_hits: dict = {}
 
     def fetch_and_scan(u):
         f = http_fetch(u, timeout=10, allow_redirects=False)
         if f.body:
-            return scan_secrets(f.body.decode(errors="ignore"))
-        return {}
+            text = f.body.decode(errors="ignore")
+            return scan_secrets(text), _body_findings(u, f, text)
+        return {}, []
 
     with make_pool(ctx.args.concurrency) as ex:
-        for res in ex.map(fetch_and_scan, sample):
+        for res, found in ex.map(fetch_and_scan, sample):
             for k, v in res.items():
                 secrets_hits.setdefault(k, []).extend(v)
+            for name, item in found:
+                body_hits.setdefault(name, []).append(item)
     for k in secrets_hits:
         secrets_hits[k] = sorted(set(secrets_hits[k]))
     (ctx.path("secrets_grep", "findings.json")).write_text(json.dumps(secrets_hits, indent=2))
+    ctx.path("secrets_grep", "body_findings.json").write_text(json.dumps(body_hits, indent=2))
     notes.append(f"secrets-light:{sum(len(v) for v in secrets_hits.values())} shape-matches")
 
     if ctx.mode != "quick":
@@ -1612,6 +1732,11 @@ def step_fuzz_and_regex(ctx: Ctx) -> StepResult:
     fuzzable = sorted(fuzz_set)
     kept, dropped = scope_filter(ctx, fuzzable)
     write_lines(ctx.path("fuzz.txt"), kept)
+    # Route each fuzz URL by its parameter name (redirect/ssrf/lfi/idor/rce/sqli), so steps
+    # 10 and 11 send each probe only where the parameter suggests it (see --fuzz-all).
+    routes = brain.route_params(kept)
+    for cls, urls in routes.items():
+        write_lines(ctx.path("parameter_files", "routes", f"{cls}.txt"), urls)
 
     gf_counts = {}
     if have("gf"):
@@ -1633,24 +1758,33 @@ def step_fuzz_and_regex(ctx: Ctx) -> StepResult:
         to_fetch += us[:per_host_cap] if per_host_cap else us
 
     deep_hits: dict[str, list[str]] = {}
+    body_hits: dict = {}
 
     def fetch_scan(u):
         f = http_fetch(u, timeout=10, allow_redirects=False)
-        return scan_secrets(f.body.decode(errors="ignore")) if f.body else {}
+        if not f.body:
+            return {}, []
+        text = f.body.decode(errors="ignore")
+        return scan_secrets(text), _body_findings(u, f, text)
 
     with make_pool(ctx.args.concurrency) as ex:
-        for res in ex.map(fetch_scan, to_fetch):
+        for res, found in ex.map(fetch_scan, to_fetch):
             for k, v in res.items():
                 deep_hits.setdefault(k, []).extend(v)
+            for name, item in found:
+                body_hits.setdefault(name, []).append(item)
     for k in deep_hits:
         deep_hits[k] = sorted(set(deep_hits[k]))
     ctx.path("regex", "secrets_hits.json").write_text(json.dumps(deep_hits, indent=2))
+    ctx.path("regex", "body_findings.json").write_text(json.dumps(body_hits, indent=2))
 
     truncated = per_host_cap is not None and any(len(v) > per_host_cap for v in by_host.values())
     return StepResult("fuzz-and-regex", "OK", time.time() - t0,
                        processed=len(to_fetch), discovered=len(kept), truncated=truncated,
                        out_of_scope_dropped=len(dropped),
-                       detail=f"gf:{gf_counts}, deep-secret-shape-matches:{sum(len(v) for v in deep_hits.values())}")
+                       detail=f"gf:{gf_counts}, deep-secret-shape-matches:{sum(len(v) for v in deep_hits.values())}, "
+                              f"body-findings:{sum(len(v) for v in body_hits.values())}, routes:"
+                              + ",".join(f"{c}={len(u)}" for c, u in routes.items() if u))
 
 
 def step_tierA(ctx: Ctx) -> StepResult:
@@ -1686,6 +1820,14 @@ def step_tierA(ctx: Ctx) -> StepResult:
     # --- GraphQL discovery ---
     graphql_candidates = [u for u in params if re.search(r"/graphql|/graphiql|/playground", u, re.I)]
     graphql_candidates, _ = scope_filter(ctx, graphql_candidates)
+    # One query per endpoint (scheme://host:port/path): query-string variants of the same
+    # endpoint used to fill all 10 slots and hide the other endpoints.
+    by_endpoint: dict = {}
+    for u in graphql_candidates:
+        ep_key = brain.endpoint_of(u)
+        if ep_key and ep_key not in by_endpoint:
+            by_endpoint[ep_key] = ep_key
+    graphql_candidates = list(by_endpoint.values())
     graphql_notes = []
     for ep in graphql_candidates[:10]:
         f = http_fetch(ep, method="POST", headers={"Content-Type": "application/json"},
@@ -1693,7 +1835,7 @@ def step_tierA(ctx: Ctx) -> StepResult:
         introspection = b"__schema" in f.body
         graphql_notes.append(f"{ep}: {'INTROSPECTION-ENABLED' if introspection else 'no introspection'}")
     write_lines(ctx.path("graphql", "notes.txt"), graphql_notes)
-    notes.append(f"graphql:{len(graphql_candidates)} endpoints")
+    notes.append(f"graphql:{len(graphql_candidates)} endpoint(s), {min(10, len(graphql_candidates))} checked")
 
     # --- JWT linting (tokens must already come from in-scope bodies) ---
     secrets_json = ctx.path("regex", "secrets_hits.json")
@@ -1702,21 +1844,35 @@ def step_tierA(ctx: Ctx) -> StepResult:
         data = json.loads(secrets_json.read_text())
         jwt_tokens = data.get("jwt_like", [])
     write_lines(ctx.path("jwt_tokens.txt"), jwt_tokens)
+    # Offline review only. The old call passed the token as jwt_tool's -t, which is the TARGET
+    # URL (the token is positional), and "-M at" sends requests outside http_fetch and the scope
+    # guard. Decoding, alg checks and a small weak-secret list need no network at all.
     jwt_notes = []
-    jwt_tool_bin = resolve_bin("jwt_tool")
-    if jwt_tokens and jwt_tool_bin:
-        for t in jwt_tokens[:20]:
-            r = run_capture([jwt_tool_bin, "-t", t, "-M", "at", "-X", "k", "-pk", "none"], timeout=15)
-            jwt_notes.append(r.stdout[:500])
+    weak = 0
+    for t in jwt_tokens[:50]:
+        out = brain.analyze_jwt(t)
+        weak += any("the secret is" in r for r in out.results)
+        jwt_notes.append(f"{brain.token_label(t)} [{out.severity}] " + "; ".join(out.results))
     write_lines(ctx.path("jwt_findings.txt"), jwt_notes)
-    notes.append(f"jwt:{len(jwt_tokens)} tokens")
+    notes.append(f"jwt:{len(jwt_tokens)} tokens reviewed offline" + (f", {weak} with a weak secret" if weak else ""))
 
     # --- SSRF OAST ---
     oast_notes = []
     fuzz = read_lines(ctx.path("fuzz.txt"))
     fuzz_in_scope, _ = scope_filter(ctx, fuzz)
-    if fuzz_in_scope and ctx.args.oast_root:
-        sample = fuzz_in_scope[: ctx.args.oast_max_per_host * 5]
+    # Parameter routing: each probe goes only to parameters whose name suggests that bug
+    # (url/next/callback -> SSRF, file/path -> traversal, id/q/search -> NoSQLi). --fuzz-all
+    # restores the old "every parameter gets every probe" behaviour.
+    fuzz_all = bool(getattr(ctx.args, "fuzz_all", False))
+    routes = brain.route_params(fuzz_in_scope)
+    ssrf_targets = fuzz_in_scope if fuzz_all else routes["ssrf"]
+    lfi_targets = fuzz_in_scope if fuzz_all else routes["lfi"]
+    nosql_targets = fuzz_in_scope if fuzz_all else list(dict.fromkeys(routes["sqli"] + routes["idor"]))
+    notes.append("routing:all parameters (--fuzz-all)" if fuzz_all else
+                 f"routing:ssrf={len(ssrf_targets)} lfi={len(lfi_targets)} nosql={len(nosql_targets)} "
+                 f"of {len(fuzz_in_scope)}")
+    if ssrf_targets and ctx.args.oast_root:
+        sample = ssrf_targets[: ctx.args.oast_max_per_host * 5]
         for turl in sample:
             token = randstr()
             oast_url = f"http://{token}.{ctx.args.oast_root}"
@@ -1725,14 +1881,15 @@ def step_tierA(ctx: Ctx) -> StepResult:
             oast_notes.append(f"{real_url} -> {f.status}")
         notes.append(f"ssrf-oast:{len(oast_notes)} attempts (check your OAST provider for callbacks)")
     else:
-        notes.append("ssrf-oast:skipped (no OAST_ROOT or no fuzz targets)")
+        notes.append("ssrf-oast:skipped (no OAST_ROOT or no SSRF-style parameters)")
     write_lines(ctx.path("oast", "ssrf_attempts.txt"), oast_notes)
 
     # --- NoSQLi / traversal (scope-restricted) ---
     nosqli_notes, trav_notes = [], []
-    if fuzz_in_scope:
+    if nosql_targets or lfi_targets:
         payloads = ['%7B%22%24ne%22%3Anull%7D', '%7B%22%24gt%22%3A%22%22%7D']
-        targets = fuzz_in_scope if not ctx.args.limit else fuzz_in_scope[: ctx.args.limit]
+        targets = nosql_targets if not ctx.args.limit else nosql_targets[: ctx.args.limit]
+        trav_targets = lfi_targets if not ctx.args.limit else lfi_targets[: ctx.args.limit]
 
         def probe_nosqli(u):
             res = []
@@ -1757,7 +1914,7 @@ def step_tierA(ctx: Ctx) -> StepResult:
             return f"[TRAV] {real} | len={len(body)}"
 
         with make_pool(ctx.args.concurrency) as ex:
-            trav_notes = list(ex.map(probe_trav, targets))
+            trav_notes = list(ex.map(probe_trav, trav_targets))
         notes.append(f"nosqli:{len(nosqli_notes)} probes ({len(targets)}/{len(fuzz_in_scope)} targets)")
         notes.append(f"traversal:{sum(1 for n in trav_notes if 'HIT' in n)} hits / {len(trav_notes)} probes")
     write_lines(ctx.path("nosqli_signals.txt"), nosqli_notes)
@@ -1794,6 +1951,30 @@ def step_tierA(ctx: Ctx) -> StepResult:
                        out_of_scope_dropped=len(dropped_hosts), detail="; ".join(notes))
 
 
+def _reflection_check(ctx: Ctx, fuzz_urls: list) -> list:
+    """kxss-style lines ("URL: <url> Param: <p> Unfiltered: [?]") for fuzz URLs whose
+    parameter value comes back in the response. Light: one GET each, capped per host."""
+    canary = "bbr" + randstr(10)
+    fuzz_urls, _ = scope_filter(ctx, fuzz_urls)
+    per_host = ctx.args.fetch_bodies_per_host
+    by_host: dict = {}
+    for u in fuzz_urls:
+        by_host.setdefault(host_of(u), []).append(u)
+    targets = [u for us in by_host.values() for u in (us[:per_host] if per_host else us)]
+    if ctx.args.limit:
+        targets = targets[: ctx.args.limit]
+
+    def check(u):
+        real = u.replace("FUZZ", canary)
+        f = http_fetch(real, timeout=8, scope_check=ctx.traffic_ok)
+        if canary.encode() in (f.body or b""):
+            return f"URL: {real} Param: {brain.fuzzed_param(u)} Unfiltered: [?]"
+        return None
+
+    with make_pool(ctx.args.concurrency) as ex:
+        return [x for x in ex.map(check, targets) if x]
+
+
 def step_deep_scanners(ctx: Ctx) -> StepResult:
     t0 = time.time()
     if ctx.mode == "quick":
@@ -1813,6 +1994,12 @@ def step_deep_scanners(ctx: Ctx) -> StepResult:
         reflections = r.stdout.splitlines()
         write_lines(ctx.path("parameter_files", "reflections.txt"), reflections)
         notes.append(f"kxss:{len(reflections)} reflections")
+    elif have("dalfox"):
+        # No kxss: find reflected parameters ourselves (one harmless GET per fuzz URL, through
+        # the scope guard), so dalfox still only gets URLs that actually reflect input.
+        reflections = _reflection_check(ctx, read_lines(ctx.path("fuzz.txt")))
+        write_lines(ctx.path("parameter_files", "reflections.txt"), reflections)
+        notes.append(f"reflections (built-in check, kxss missing):{len(reflections)}")
 
     # dalfox - only on in-scope reflection candidates
     if reflections and have("dalfox"):
@@ -1831,9 +2018,11 @@ def step_deep_scanners(ctx: Ctx) -> StepResult:
     else:
         notes.append("dalfox:skipped")
 
-    # open redirect - scope-restricted
+    # open redirect - scope-restricted, and only on redirect-style parameters (unless --fuzz-all)
     fuzz = read_lines(ctx.path("fuzz.txt"))
     fuzz, _ = scope_filter(ctx, fuzz)
+    if not getattr(ctx.args, "fuzz_all", False):
+        fuzz = brain.route_params(fuzz)["redirect"]
     redirs = []
     for u in fuzz:
         real = u.replace("FUZZ", "https://example.com")
@@ -2094,13 +2283,54 @@ def step_brain(ctx: Ctx) -> StepResult:
     tier = brain_tier(ctx)
     if tier == "off":
         return StepResult("smart-followups", "SKIP", time.time() - t0, detail="--brain off")
-    signals = brain.collect_signals(ctx.workdir, ctx.in_scope)
+    engine = build_brain(ctx, tier)
+    state_file = ctx.ckpt_dir / "brain_state.json"
+    if getattr(ctx.args, "resume", False) and state_file.exists():
+        try:
+            prior = [json.loads(x) for x in read_lines(ctx.path("brain", "decisions.jsonl"))]
+            engine.load_state(json.loads(state_file.read_text()), prior)
+        except ValueError:
+            pass
+
+    def save_state(_d=None) -> None:
+        try:
+            ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
+            state_file.write_text(json.dumps(engine.export_state()))
+        except OSError:
+            pass
+
+    shown = engine.on_decision
+
+    def on_decision(d) -> None:
+        shown(d)
+        save_state()
+    engine.on_decision = on_decision
+    engine.run(brain.collect_signals(ctx.workdir, ctx.in_scope))
+    save_state()
+    for path, n in brain.write_report(ctx.path("brain", "summary.json").parent, engine):
+        _file_event(path, "write", n)
+    s = engine.summary()
+    detail = (f"tier {tier}: {s['signals']} signals ({s['signals_out_of_scope']} outside scope), "
+              f"{s['checks_run']} checks run, {s['reused']} reused, {s['requests']}/{s['budget']} requests, "
+              f"{s['findings']} findings")
+    for k, txt in (("needs_approval", "need approval (see brain/queue.md)"), ("queued", "queued for a human"),
+                   ("over_budget", "over budget"), ("skipped_host", "skipped (host paused)"),
+                   ("blocked_scope", "blocked by scope")):
+        if s[k]:
+            detail += f", {s[k]} {txt}"
+    return StepResult("smart-followups", "OK", time.time() - t0, count=s["findings"], detail=detail)
+
+
+def build_brain(ctx: Ctx, tier: str) -> "brain.Brain":
+    """The rule engine wired to this run: every request through http_fetch with
+    scope_check=ctx.traffic_ok (pinned guard with --scope-file), no redirects, the host
+    circuit breaker, --brain-budget, --rate-limit and the WAF tags from 04_visual."""
 
     def fetch(method, url, headers, data):
         f = http_fetch(url, method=method, headers=headers, data=data, timeout=10, allow_redirects=False,
                        max_body=1_000_000, scope_check=ctx.traffic_ok)
         return brain.Response(f.status, {str(k).lower(): v for k, v in (f.headers or {}).items()},
-                              f.body or b"", f.error)
+                              f.body or b"", f.error, url=url)
 
     def on_decision(d) -> None:
         emit("decision", **d.event())
@@ -2110,21 +2340,10 @@ def step_brain(ctx: Ctx) -> StepResult:
     def on_blocked(url: str, why: str) -> None:
         ctx.record_oos([f"brain: {url} ({why})"])
 
-    engine = brain.Brain(brain.RULES, max_tier=tier, fetch=fetch, scope_ok=ctx.traffic_ok,
-                         budget=ctx.args.brain_budget, rate=ctx.args.rate_limit,
-                         facts=brain.Facts(ctx.workdir), on_decision=on_decision, on_blocked=on_blocked,
-                         should_stop=_cancelled)
-    engine.run(signals)
-    for path, n in brain.write_report(ctx.path("brain", "summary.json").parent, engine):
-        _file_event(path, "write", n)
-    s = engine.summary()
-    detail = (f"tier {tier}: {s['signals']} signals, {s['checks_run']} checks run, {s['reused']} reused, "
-              f"{s['requests']}/{s['budget']} requests, {s['findings']} findings")
-    if s["skipped_tier"]:
-        detail += f", {s['skipped_tier']} need a higher --brain tier"
-    if s["skipped_budget"]:
-        detail += f", {s['skipped_budget']} skipped (budget used up)"
-    return StepResult("smart-followups", "OK", time.time() - t0, count=s["findings"], detail=detail)
+    return brain.Brain(brain.RULES, max_tier=tier, fetch=fetch, scope_ok=ctx.traffic_ok, in_scope=ctx.in_scope,
+                       budget=ctx.args.brain_budget, rate=ctx.args.rate_limit, facts=brain.Facts(ctx.workdir),
+                       on_decision=on_decision, on_blocked=on_blocked, should_stop=_cancelled,
+                       host_tags=brain.collect_host_tags(ctx.workdir), host_paused=host_paused)
 
 
 def _brain_summary(ctx: Ctx) -> Optional[dict]:
@@ -2168,6 +2387,8 @@ def step_summary(ctx: Ctx) -> StepResult:
         "takeovers": len(takeovers),
         "out_of_scope_requests_blocked": ctx.out_of_scope_total,
     }
+    with _HEALTH_LOCK:
+        summary["hosts_paused"] = sum(1 for v in _HOST_HEALTH.values() if v.get("paused"))
     b = _brain_summary(ctx)
     if b is not None:
         summary["smart_findings"] = b.get("findings", 0)
@@ -2270,6 +2491,7 @@ def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], 
     # one nuclei was mid-way through - exactly what chunking/resumability
     # was built to prevent. A denylist here missed TIMEOUT once already;
     # listing the few statuses that truly mean "done" can't miss a new one.
+    save_host_health(ctx)
     if result.status in ("OK", "SKIP"):
         mark_done(ctx, tag)
 
@@ -2456,6 +2678,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="highest tier the smart follow-ups (step 13b_brain) may use: off, notes (no requests), "
                         "light (GET only) or active (may POST, e.g. GraphQL introspection). Default: active in "
                         "deep mode, light in quick mode")
+    p.add_argument("--fuzz-all", action="store_true",
+                   help="send every probe (SSRF, NoSQLi, traversal, open redirect) to every parameter, instead "
+                        "of routing each probe to parameters whose name suggests that bug")
     p.add_argument("--brain-budget", type=_positive_int, default=brain.DEFAULT_BUDGET,
                    help=f"most requests the smart follow-ups may send in total (default {brain.DEFAULT_BUDGET})")
     p.add_argument("--only", default=None, help="comma-separated step tags to run, e.g. 01_nmap,02_subdomains")
@@ -2508,6 +2733,10 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
     global _RUN_WORKDIR, _HTTP_SEEN
     _RUN_WORKDIR = workdir
     _HTTP_SEEN = {}
+    with _HEALTH_LOCK:
+        _HOST_HEALTH.clear()
+    if resume:
+        load_host_health(ctx)
     planned = [t for t, _, _ in STEPS if not only or t in only or t == "14_summary"]
     emit("run_start", domain=domain, mode=args.mode, workdir=str(workdir.resolve()),
          scope=(ctx.guard.source if ctx.guard else f"{domain} and its subdomains"),

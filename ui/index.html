@@ -510,9 +510,10 @@ en: {
   brain_title: "Smart decisions",
   brain_sub: "What Bugbro saw, which follow-up check it picked and why. Amber and red rows are leads to confirm by hand",
   b_seen: "What it saw, and where", b_rule: "Follow-up it picked", b_result: "Result",
-  a_ran: "ran", a_reused: "reused an earlier result", a_skipped_tier: "skipped: needs a higher --brain tier",
-  a_skipped_scope: "skipped: failed the scope check", a_skipped_budget: "skipped: request budget used up",
+  a_ran: "ran", a_reused: "reused an earlier result", a_queued: "queued for a human", a_needs_approval: "needs approval",
+  a_blocked_scope: "blocked by the scope check", a_over_budget: "over budget", a_skipped_host: "host paused",
   a_skipped_limit: "skipped: rule limit reached", a_error: "rule error", b_req: "{n} requests", b_req1: "1 request", b_noreq: "no requests",
+  c_paused: "paused {h} for the rest of the run: {r}",
   rawlog: "Raw log"
 },
 hl: {
@@ -560,9 +561,10 @@ hl: {
   brain_title: "Smart decisions",
   brain_sub: "Bugbro ne kya dekha, kaunsa follow-up check chuna aur kyun. Amber aur laal rows leads hain, inhe khud confirm karo",
   b_seen: "Kya dikha, aur kahan", b_rule: "Kaunsa follow-up chuna", b_result: "Result",
-  a_ran: "chala", a_reused: "pehle ka result use kiya", a_skipped_tier: "skip: isse upar ka --brain tier chahiye",
-  a_skipped_scope: "skip: scope check pass nahi hua", a_skipped_budget: "skip: request budget khatam",
+  a_ran: "chala", a_reused: "pehle ka result use kiya", a_queued: "insaan ke liye queue kiya", a_needs_approval: "approval chahiye",
+  a_blocked_scope: "scope check ne roka", a_over_budget: "budget khatam", a_skipped_host: "host ruka hua hai",
   a_skipped_limit: "skip: rule ki limit poori", a_error: "rule me error", b_req: "{n} requests", b_req1: "1 request", b_noreq: "koi request nahi",
+  c_paused: "{h} ko is run ke liye roka: {r}",
   rawlog: "Raw log"
 }};
 
@@ -912,7 +914,7 @@ function renderRun() {
 const SEV_RANK = {high: 3, medium: 2, low: 1, info: 0};
 function actionText(a) { const k = "a_" + a; return (T[lang][k] || T.en[k]) ? t(k) : String(a || ""); }
 function reqText(n) { return !n ? t("b_noreq") : n === 1 ? t("b_req1") : t("b_req", {n}); }
-function isLead(e) { return (e.action === "ran" || e.action === "reused") && e.severity && e.severity !== "info"; }
+function isLead(e) { return (e.action === "ran" || e.action === "reused" || e.action === "queued") && e.severity && e.severity !== "info"; }
 function renderBrain(sum) {
   const rows = R.events.filter(e => e.k === "decision");
   const body = $("r-brain"); body.textContent = "";
@@ -922,13 +924,13 @@ function renderBrain(sum) {
     top.forEach(txt => { const tr = el("tr"); const td = el("td", "res", txt); td.colSpan = 3; tr.append(td); body.append(tr); });
     return;
   }
-  const acted = e => (e.action === "ran" || e.action === "reused") ? 1 : 0;
+  const acted = e => (e.action === "ran" || e.action === "reused" || e.action === "queued") ? 1 : 0;
   rows.slice().sort((a, b) => acted(b) - acted(a) || (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0))
     .slice(0, 60).forEach(e => {
       const tr = el("tr");
       const td1 = el("td"); td1.append(el("div", "fn", (e.signal || "") + "  ·  " + (e.seen || "")), el("div", "fp", e.source || ""));
       const td2 = el("td"); td2.append(el("div", "fn", e.rule || ""), el("div", "why", e.why || ""),
-        el("div", "fp", actionText(e.action) + (e.tier === "notes" ? "" : "  ·  " + reqText(e.requests))));
+        el("div", "fp", actionText(e.action) + (e.queue_id ? " (" + e.queue_id + ")" : "") + (e.tier === "notes" ? "" : "  ·  " + reqText(e.requests))));
       const td3 = el("td", "res");
       if (acted(e)) td3.append(el("span", "sev" + (e.severity === "high" ? " high" : isLead(e) ? " lead" : ""), e.severity || "info"));
       td3.append(document.createTextNode(e.result || ""));
@@ -1002,14 +1004,17 @@ function renderEvent(e) {
         sp("c-code" + (code ? code[0] : "0"), code || ("✕ " + (e.err || "error"))), sp("c-http", "  " + (e.ms || 0) + "ms" + (e.bytes ? "  " + fmtSize(e.bytes) : ""))]);
     }
     case "decision": {
-      const skip = String(e.action || "").startsWith("skipped") || e.action === "error";
+      const skip = !["ran", "reused", "queued"].includes(e.action);
       const wrap = el("div", "k-decision");
       wrap.append(line("decision", e.ts, [sp("c-prompt", "  ◆ "), sp("c-res", (e.signal || "") + "  "), sp("c-tool", e.seen || ""),
         sp("c-path", "  ·  " + (e.source || ""))]));
       wrap.append(line("decision", null, [sp("c-res", "    → "), sp("c-tool", e.rule || ""),
-        sp("c-res", "  ·  " + actionText(e.action) + (e.tier === "notes" ? "" : "  ·  " + reqText(e.requests)) + (e.result ? "  ·  " : "")),
+        sp("c-res", "  ·  " + actionText(e.action) + (e.queue_id ? " (" + e.queue_id + ")" : "") + (e.tier === "notes" ? "" : "  ·  " + reqText(e.requests)) + (e.result ? "  ·  " : "")),
         sp(isLead(e) ? (e.severity === "high" ? "c-bad" : "c-warn") : skip ? "c-res" : "c-ok", e.result || "")]));
       return wrap;
+    }
+    case "host_paused": {
+      return line("blocked", e.ts, [sp("c-warn", "  ⏸ " + t("c_paused", {h: e.host || "?", r: e.reason || ""}))]);
     }
     case "blocked": {
       return line("blocked", e.ts, [sp("c-warn", "  ⊘ " + t("c_blocked", {n: e.count})), sp("c-res", (e.examples || []).length ? "  " + e.examples.slice(0, 3).join(", ") : "")]);

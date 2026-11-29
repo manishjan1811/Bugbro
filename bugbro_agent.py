@@ -1066,10 +1066,12 @@ class Agent:
 
         n_req = sum(sent(r) for r in rows)
         items = [{"rule": clean_text(str(r.get("rule", "?")), 40), "action": clean_text(str(r.get("action", "?")), 30),
-                  "target": redact_url(clean_text(str(r.get("target", "")), 300)), "requests": sent(r)}
+                  "target": redact_url(clean_text(str(r.get("target", "")), 300)), "requests": sent(r),
+                  **({"queue_id": clean_text(str(r["queue_id"]), 10)} if r.get("queue_id") else {})}
                  for r in rows[:50]]
+        waiting = [i["queue_id"] for i in items if i.get("queue_id")]
         self.audit.write("brain_decisions", job_id=jid, tier=tier, decisions=len(rows), requests=n_req,
-                         items=items, more=max(0, len(rows) - 50))
+                         waiting_for_human=waiting, items=items, more=max(0, len(rows) - 50))
 
     def _job(self, jid: str) -> Tuple[Path, dict]:
         if not re.match(r"^[a-f0-9]{10}$", str(jid)):

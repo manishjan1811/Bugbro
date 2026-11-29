@@ -278,6 +278,7 @@ Bugbro/
         ├── secret.txt                     ← possible keys in JavaScript (Deep)
         ├── brain/decisions.md             ← why each smart check ran, and what it found
         ├── brain/manual_tests.md          ← ideas to test by hand
+        ├── brain/queue.md                 ← work that waits for your OK
         ├── out_of_scope_skipped.txt       ← things Bugbro refused to touch
         ├── summary.json                   ← the numbers you see on the page
         └── report.json                    ← the full report
@@ -297,26 +298,56 @@ It uses simple rules, not AI. So it is fast, free, and gives the same answer eve
 | When Bugbro sees... | It does this | Requests it sends |
 |---|---|---|
 | **WordPress** | Checks for a public user list, `xmlrpc.php`, `readme.html` and a public `debug.log` | Up to 4 GET per website |
-| **A GraphQL link** | Checks if anyone can download the full API map (*introspection*). If step 10 already checked it, Bugbro reuses that answer | 1 POST (Deep scan only) |
-| **A login token (JWT)** | Reads it on your computer: no signature, weak secret, no expiry date, private data inside | None |
-| **A cloud bucket name** (Amazon S3, Google, Azure) | If the bucket's address is **in your scope**, checks if the bucket was deleted (someone could take it). If not, it only writes a note for you | 1 GET, or none |
-| **A login page** | Adds a checklist for testing the login by hand | None |
 | **Spring Boot** | Checks if its `/actuator` pages are open to everyone | Up to 3 GET per website |
+| **A GraphQL link** | Checks if anyone can download the full API map (*introspection*). If step 10 already checked it, Bugbro reuses that answer | 1 POST (Deep scan only) |
+| **A live website** | Checks once if its `.git` folder is public (source code leak). Never downloads it | 2 GET per website |
+| **A cloud bucket name** (Amazon S3, Google, Azure) | If the bucket's address is **in your scope**, checks if the bucket was deleted (someone could take it). If not, it only writes a note | 1 GET, or none |
+| **A page that asks for a login** (HTTP 401) | Notes the login type and its name (*realm*). For Windows (NTLM) logins it also reads the internal server names the server gives out. No password is ever sent | Up to 2 GET |
+| **IIS (Windows web server)** | Checks if short file names (`ABCDEF~1`) leak. If yes, the full search is **queued for you**, never run by Bugbro | 2 GET |
+| **A folder link** | Checks if the folder lists its files. Files in the list become new clues | 1 GET per folder |
+| **A login token (JWT)** | Reads it on your computer: no signature, a weak secret from a short list, no expiry date, private data inside | None |
+| **An error page or stack trace, or a serialized Java/.NET object** in a page | Writes it down as a finding | None |
+| **Link inputs by name** (`?next=`, `?file=`, `?id=`, `?cmd=`...) | Groups them by the bug they hint at, and sends each test only to the matching inputs (see below) | None |
+| **A database or other service port open** (SSH, Redis, MySQL...) | Writes a note. Never tries passwords | None |
+| **A login page** | Adds a checklist for testing the login by hand | None |
 
 One check can lead to another. Example: WordPress found → WordPress checks → its login page → login checklist.
 
 ### Safe by design
 
 - Every extra request goes through the same **scope guard** as the rest of Bugbro. A rule can only talk to the website where its clue was found.
-- Bucket names on Amazon, Google or Azure are **not your target**. Bugbro never contacts them, unless your scope file lists them.
-- There is a total limit of 150 extra requests (change it with `--brain-budget`), and your speed limit (`--rate-limit`) still applies.
+- **Scope distance:** things that are in your scope are distance 0. Things Bugbro only *learned about* (a bucket on Amazon, a link to another site, an internal server name) are distance 1. They go in the report, but Bugbro never contacts them. A name never counts as "in scope" just because of the address it points to.
+- **Circuit breakers:** if a website answers "too many requests" (429), asks to wait (`Retry-After`), or times out 3 times in a row, Bugbro stops sending to it for the rest of the scan. Websites behind a WAF or CDN (like Cloudflare) get a slower speed, skip folder brute-forcing, and skip the 1000-port scan.
+- **Catch-all websites:** some websites answer every made-up address with the same page. Bugbro asks for one random address first (one extra request per website), and ignores answers that look the same, so they don't become fake findings.
+- There is a total limit of 250 extra requests (change it with `--brain-budget`), and your speed limit (`--rate-limit`) still applies.
 - `--brain` sets the highest level: `notes` (no requests at all), `light` (GET only, the Quick scan default), `active` (may also POST, the Deep scan default), or `off`.
+
+### Inputs get only the tests that fit them
+
+Before, steps 10 and 11 sent every test to every link input. Now each test goes only where the input's name fits it:
+`?url=` and `?next=` get the SSRF and open-redirect tests, `?file=` and `?path=` get the path traversal test, and `?id=` and `?q=` get the NoSQL test.
+This sends far fewer requests. To test every input with everything, like before, add `--fuzz-all`.
+
+### Every decision has a reason
+
+For every match, Bugbro writes down what happened and **why**:
+
+| Verdict | Meaning |
+|---|---|
+| **ran** | The check ran. The reason says what clue started it and where the clue came from |
+| **reused** | An earlier step already answered this, so no new request was sent |
+| **needs approval** | The check is above the level you allowed. It gets an id like `q1` in `brain/queue.md`. Allow it with `--brain active --resume` |
+| **queued** | Work Bugbro never does by itself (like brute forcing). It is listed in `brain/queue.md` for you |
+| **blocked by scope** | The website failed the scope check. Nothing was sent |
+| **over budget** / **host paused** | The request limit was used up, or the website was paused by a circuit breaker |
+
+If a scan stops early, `--resume` continues the smart step without repeating finished checks.
 
 ### Where to see the decisions
 
 - **Web page:** the live console shows each decision as it happens. When the scan ends, the **Smart decisions** table shows what Bugbro saw, where it saw it, which check it picked, and what it found.
 - **Terminal:** the summary at the end lists the smart decisions.
-- **Files:** `brain/decisions.md` has every decision. `brain/manual_tests.md` has ideas to test by hand.
+- **Files:** `brain/decisions.md` has every decision. `brain/queue.md` lists what waits for you. `brain/manual_tests.md` has ideas to test by hand.
 
 > [!WARNING]
 > Smart follow-up results are **leads**, just like the amber numbers. Confirm each one by hand before you report it.
@@ -429,7 +460,8 @@ python3 bugbro.py example.com --scope-file scope.txt    # follow a program's exa
 | `--rate-limit N` | Go slower: about N requests per second, for tools that support it |
 | `--only 02_subdomains,03_liveness` | Run only some steps |
 | `--brain off\|notes\|light\|active` | Highest level for the smart step (default: `active` in Deep, `light` in Quick) |
-| `--brain-budget N` | Most extra requests the smart step may send (default: 150) |
+| `--brain-budget N` | Most extra requests the smart step may send (default: 250) |
+| `--fuzz-all` | Send every test to every link input, instead of only the inputs whose name fits the test |
 | `--json` | Print only the final report, as JSON |
 | `--events` | Print one JSON line for each step, command, saved file and request (the web page uses this) |
 
@@ -488,6 +520,9 @@ Smart rules live in [`bugbro_brain.py`](bugbro_brain.py), in the `RULES` list. E
 | `watches` | Which clue starts it, like `tech:wordpress` or `jwt` |
 | `tier` | `notes` (no requests), `light` (GET only) or `active` (may POST) |
 | `max_requests`, `max_targets` | How much it may send, per website and in total |
+| `per` | How it avoids repeats: once per `event`, `host`, `hostport`, `endpoint` or `domain` |
+| `max_distance` | `0` (default) means it only acts on things in your scope |
+| `path_checks` | `True` compares answers with a random-path page, so catch-all websites give no fake findings |
 | `why` | One line that explains the decision in the summary |
 | `check` | A small function. It gets a `probe`, the only way it can send a request |
 

@@ -280,6 +280,7 @@ Bugbro/
         ├── secret.txt                     ← JavaScript me possible keys (Deep)
         ├── brain/decisions.md             ← har smart check kyun chala, aur kya mila
         ├── brain/manual_tests.md          ← haath se test karne ke ideas
+        ├── brain/queue.md                 ← jo kaam tumhari OK ka intezaar kar raha hai
         ├── out_of_scope_skipped.txt       ← jo Bugbro ne chhune se mana kiya
         ├── summary.json                   ← page pe dikhne wale numbers
         └── report.json                    ← poori report
@@ -299,26 +300,56 @@ Ye simple rules use karta hai, AI nahi. Isliye ye tez hai, free hai, aur har baa
 | Jab Bugbro ko ye dikhe... | Ye karta hai | Kitni requests |
 |---|---|---|
 | **WordPress** | Public user list, `xmlrpc.php`, `readme.html` aur public `debug.log` check karta hai | Har website pe max 4 GET |
-| **GraphQL link** | Check karta hai ki koi bhi poora API map download kar sakta hai ya nahi (*introspection*). Agar step 10 ne pehle hi check kiya ho, to wahi jawab use karta hai | 1 POST (sirf Deep scan) |
-| **Login token (JWT)** | Tumhare computer pe hi padhta hai: signature nahi, kamzor secret, expiry date nahi, andar private data | Koi nahi |
-| **Cloud bucket ka naam** (Amazon S3, Google, Azure) | Agar bucket ka address **tumhare scope me** hai, to check karta hai ki bucket delete to nahi hua (koi aur use le sakta hai). Warna sirf tumhare liye note likhta hai | 1 GET, ya koi nahi |
-| **Login page** | Login ko haath se test karne ki checklist jodta hai | Koi nahi |
 | **Spring Boot** | Check karta hai ki `/actuator` pages sabke liye khule to nahi | Har website pe max 3 GET |
+| **GraphQL link** | Check karta hai ki koi bhi poora API map download kar sakta hai ya nahi (*introspection*). Agar step 10 ne pehle hi check kiya ho, to wahi jawab use karta hai | 1 POST (sirf Deep scan) |
+| **Live website** | Ek baar check karta hai ki `.git` folder public to nahi (source code leak). Use kabhi download nahi karta | Har website pe 2 GET |
+| **Cloud bucket ka naam** (Amazon S3, Google, Azure) | Agar bucket ka address **tumhare scope me** hai, to check karta hai ki bucket delete to nahi hua (koi aur use le sakta hai). Warna sirf note likhta hai | 1 GET, ya koi nahi |
+| **Login maangne wala page** (HTTP 401) | Login ka type aur uska naam (*realm*) note karta hai. Windows (NTLM) login me server jo internal server names batata hai wo bhi padhta hai. Password kabhi nahi bhejta | Max 2 GET |
+| **IIS (Windows web server)** | Check karta hai ki chhote file names (`ABCDEF~1`) leak to nahi hote. Agar haan, to poori search **tumhare liye queue** hoti hai, Bugbro khud nahi chalata | 2 GET |
+| **Folder ka link** | Check karta hai ki folder apni files ki list dikhata hai ya nahi. List ki files naye clues ban jati hain | Har folder pe 1 GET |
+| **Login token (JWT)** | Tumhare computer pe hi padhta hai: signature nahi, chhoti list ka kamzor secret, expiry date nahi, andar private data | Koi nahi |
+| **Page me error, stack trace, ya serialized Java/.NET object** | Finding ke roop me likh leta hai | Koi nahi |
+| **Link inputs ke naam** (`?next=`, `?file=`, `?id=`, `?cmd=`...) | Unhe us bug ke hisaab se group karta hai jiska wo ishara dete hain, aur har test sirf matching inputs ko bhejta hai (neeche dekho) | Koi nahi |
+| **Database ya dusri service ka port khula** (SSH, Redis, MySQL...) | Note likhta hai. Password kabhi try nahi karta | Koi nahi |
+| **Login page** | Login ko haath se test karne ki checklist jodta hai | Koi nahi |
 
 Ek check se doosra check nikal sakta hai. Jaise: WordPress mila → WordPress checks → uska login page → login checklist.
 
 ### Design se hi safe
 
 - Har extra request Bugbro ke baaki hisson jaise hi **scope guard** se hoke jaati hai. Rule sirf usi website se baat kar sakta hai jahan uska clue mila.
-- Amazon, Google ya Azure ke bucket names **tumhara target nahi** hain. Bugbro unhe kabhi contact nahi karta, jab tak tumhari scope file me wo likhe na hon.
-- Total 150 extra requests ki limit hai (`--brain-budget` se badlo), aur tumhari speed limit (`--rate-limit`) bhi lagti hai.
+- **Scope distance:** jo cheezein tumhare scope me hain wo distance 0 hain. Jo cheezein Bugbro ko sirf *pata chali* (Amazon pe bucket, dusri site ka link, internal server ka naam) wo distance 1 hain. Wo report me aati hain, par Bugbro unhe kabhi contact nahi karta. Koi naam sirf isliye "scope me" nahi maana jata kyunki wo kisi address pe point karta hai.
+- **Circuit breakers:** agar koi website "too many requests" (429) bole, rukne ko kahe (`Retry-After`), ya lagaatar 3 baar time out ho, to Bugbro baaki scan me us website ko kuch nahi bhejta. WAF ya CDN (jaise Cloudflare) ke peeche wali websites ko dheemi speed milti hai, aur unpe folder brute-force aur 1000-port scan skip hota hai.
+- **Catch-all websites:** kuch websites har banaye hue address pe same page dikhati hain. Bugbro pehle ek random address maangta hai (har website pe ek extra request), aur jo jawab usi jaisa dikhe use ignore karta hai, taaki wo nakli findings na banein.
+- Total 250 extra requests ki limit hai (`--brain-budget` se badlo), aur tumhari speed limit (`--rate-limit`) bhi lagti hai.
 - `--brain` sabse upar ka level set karta hai: `notes` (koi request nahi), `light` (sirf GET, Quick scan ka default), `active` (POST bhi, Deep scan ka default), ya `off`.
+
+### Har input ko sirf uske layak test
+
+Pehle steps 10 aur 11 har test har link input ko bhejte the. Ab har test sirf wahan jata hai jahan input ka naam fit baithta hai:
+`?url=` aur `?next=` ko SSRF aur open-redirect test, `?file=` aur `?path=` ko path traversal test, aur `?id=` aur `?q=` ko NoSQL test milta hai.
+Isse bahut kam requests jaati hain. Pehle ki tarah har input ko sab kuch bhejna ho to `--fuzz-all` lagao.
+
+### Har decision ki wajah
+
+Har match ke liye Bugbro likhta hai ki kya hua aur **kyun**:
+
+| Verdict | Matlab |
+|---|---|
+| **ran** | Check chala. Wajah me likha hai kaunse clue se shuru hua aur wo clue kahan se aaya |
+| **reused** | Pichhle step ne pehle hi jawab de diya tha, isliye nayi request nahi gayi |
+| **needs approval** | Check tumhare allow kiye level se upar hai. Use `brain/queue.md` me `q1` jaisi id milti hai. `--brain active --resume` se allow karo |
+| **queued** | Aisa kaam jo Bugbro khud kabhi nahi karta (jaise brute force). `brain/queue.md` me tumhare liye likha jata hai |
+| **blocked by scope** | Website scope check me fail hui. Kuch nahi bheja gaya |
+| **over budget** / **host paused** | Request limit khatam ho gayi, ya circuit breaker ne website ko rok diya |
+
+Agar scan beech me ruk jaye, to `--resume` smart step ko wahin se aage chalata hai, poore ho chuke checks dobara nahi chalte.
 
 ### Decisions kahan dikhenge
 
 - **Web page:** live console har decision usi waqt dikhata hai. Scan khatam hone pe **Smart decisions** table batata hai ki Bugbro ne kya dekha, kahan dekha, kaunsa check chuna, aur kya mila.
 - **Terminal:** aakhri summary me smart decisions ki list aati hai.
-- **Files:** `brain/decisions.md` me har decision hai. `brain/manual_tests.md` me haath se test karne ke ideas hain.
+- **Files:** `brain/decisions.md` me har decision hai. `brain/queue.md` me wo kaam hai jo tumhara intezaar kar raha hai. `brain/manual_tests.md` me haath se test karne ke ideas hain.
 
 > [!WARNING]
 > Smart follow-up ke results **leads** hain, bilkul narangi (amber) numbers ki tarah. Report karne se pehle har ek ko haath se confirm karo.
@@ -431,7 +462,8 @@ python3 bugbro.py example.com --scope-file scope.txt    # program ka exact scope
 | `--rate-limit N` | Dheere chalo: lagbhag N requests per second, jo tools support karte hain unke liye |
 | `--only 02_subdomains,03_liveness` | Sirf kuch steps chalao |
 | `--brain off\|notes\|light\|active` | Smart step ka sabse upar ka level (default: Deep me `active`, Quick me `light`) |
-| `--brain-budget N` | Smart step zyada se zyada kitni extra requests bheje (default: 150) |
+| `--brain-budget N` | Smart step zyada se zyada kitni extra requests bheje (default: 250) |
+| `--fuzz-all` | Har test har link input ko bhejo, sirf un inputs ko nahi jinka naam test se match karta hai |
 | `--json` | Sirf aakhri report JSON me print karo |
 | `--events` | Har step, command, saved file aur request ki ek JSON line print karo (web page yahi use karta hai) |
 
@@ -490,6 +522,9 @@ Smart rules [`bugbro_brain.py`](bugbro_brain.py) me `RULES` list me hain. Har ru
 | `watches` | Kaunsa clue ise shuru karta hai, jaise `tech:wordpress` ya `jwt` |
 | `tier` | `notes` (koi request nahi), `light` (sirf GET) ya `active` (POST bhi) |
 | `max_requests`, `max_targets` | Kitna bhej sakta hai, har website pe aur total |
+| `per` | Repeat kaise roke: har `event`, `host`, `hostport`, `endpoint` ya `domain` pe ek baar |
+| `max_distance` | `0` (default) matlab sirf tumhare scope ki cheezon pe kaam karta hai |
+| `path_checks` | `True` jawab ko random-path wale page se milata hai, taaki catch-all websites nakli findings na dein |
 | `why` | Ek line jo summary me decision samjhati hai |
 | `check` | Ek chhota function. Ise ek `probe` milta hai, request bhejne ka yahi ek raasta hai |
 
