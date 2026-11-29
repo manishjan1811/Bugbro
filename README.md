@@ -359,7 +359,7 @@ You can press **Stop** at any time. Your results so far are kept.
 
 <br>
 
-## 🧑‍💻 For experts
+## 🔧 For experts
 
 <details>
 <summary><b>Use the command line</b></summary>

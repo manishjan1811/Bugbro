@@ -361,7 +361,7 @@ Badi website pe Deep scan me ghante lag sakte hain. Pehle **Quick** try karo.
 
 <br>
 
-## 🧑‍💻 Experts ke liye
+## 🔧 Experts ke liye
 
 <details>
 <summary><b>Command line se chalao</b></summary>
