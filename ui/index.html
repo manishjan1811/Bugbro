@@ -3,166 +3,1031 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bugbro — local scanner</title>
+<meta name="bugbro-token" content="__BUGBRO_TOKEN__">
+<title>Bugbro</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141415'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%234cc38a'/%3E%3C/svg%3E">
 <style>
+/* Bugbro web UI. Design pass based on "unslop" by Damir Sokolovsky (@heydamir), CC BY 4.0. */
+:root{
+  --bg:#141415; --side:#0f0f10; --card:#19191b; --raised:#232325; --hover:#1e1e20;
+  --line:rgba(237,237,237,.08); --line-2:rgba(237,237,237,.14);
+  --text:#ededed; --text-2:#a1a1a6; --muted:#85858b;
+  --accent:#4cc38a; --accent-ink:#0b1f14; --accent-soft:rgba(76,195,138,.12);
+  --bad:#e5484d; --bad-soft:rgba(229,72,77,.12); --warn:#d6a44a; --warn-soft:rgba(214,164,74,.12);
+  --info:#7aa7e8;
+  --btn:#ededed; --btn-ink:#141415;
+  --term:#0b0b0c; --term-line:rgba(237,237,237,.06);
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:"SF Mono",ui-monospace,"JetBrains Mono",Menlo,Consolas,monospace;
+  --ease:cubic-bezier(.22,1,.36,1);
+  color-scheme:dark;
+}
+@media (prefers-color-scheme: light){
   :root{
-    --bg:#0e1116; --panel:#161b22; --panel2:#1b2230; --line:#2b3442;
-    --text:#e6edf3; --dim:#9aa7b4; --accent:#3fb950; --accent2:#2f81f7;
-    --warn:#f0a202; --danger:#f85149; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --bg:#fafafa; --side:#f4f4f5; --card:#ffffff; --raised:#f4f4f5; --hover:#ececee;
+    --line:rgba(23,23,23,.08); --line-2:rgba(23,23,23,.15);
+    --text:#171717; --text-2:#525252; --muted:#737373;
+    --accent:#15803d; --accent-ink:#ffffff; --accent-soft:rgba(21,128,61,.09);
+    --bad:#dc2626; --bad-soft:rgba(220,38,38,.08); --warn:#a16207; --warn-soft:rgba(161,98,7,.1); --info:#2563eb;
+    --btn:#171717; --btn-ink:#ffffff;
+    color-scheme:light;
   }
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);
-       font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.5}
-  .wrap{max-width:900px;margin:0 auto;padding:24px 16px 64px}
-  header{display:flex;align-items:center;gap:12px;margin-bottom:6px}
-  header .logo{font-size:28px}
-  h1{font-size:22px;margin:0}
-  .sub{color:var(--dim);font-size:14px;margin:0 0 18px}
-  .warn{background:#2a2111;border:1px solid #5a4410;color:#f3d79a;
-        padding:10px 14px;border-radius:10px;font-size:13px;margin-bottom:18px}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:18px}
-  label{display:block;font-size:13px;color:var(--dim);margin:0 0 6px}
-  .row{display:flex;gap:14px;flex-wrap:wrap}
-  .row > div{flex:1;min-width:200px}
-  input[type=text],select{width:100%;background:var(--panel2);border:1px solid var(--line);
-       color:var(--text);padding:10px 12px;border-radius:9px;font-size:15px}
-  .check{display:flex;align-items:center;gap:8px;margin-top:26px;color:var(--text);font-size:14px}
-  .btns{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
-  button{border:0;border-radius:9px;padding:11px 18px;font-size:15px;font-weight:600;cursor:pointer}
-  .run{background:var(--accent);color:#06240f}
-  .run:disabled{opacity:.5;cursor:not-allowed}
-  .stop{background:var(--panel2);color:var(--text);border:1px solid var(--line)}
-  .status{font-size:13px;color:var(--dim);margin-top:12px;min-height:18px}
-  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--dim);margin-right:7px;vertical-align:middle}
-  .dot.run{background:var(--warn);animation:pulse 1s infinite}
-  .dot.ok{background:var(--accent)} .dot.err{background:var(--danger)}
-  @keyframes pulse{50%{opacity:.35}}
-  pre.log{background:#0a0d12;border:1px solid var(--line);border-radius:10px;padding:14px;
-       font-family:var(--mono);font-size:12.5px;color:#cfe3d6;max-height:420px;overflow:auto;white-space:pre-wrap;margin:0}
-  .results{display:none;margin-top:14px}
-  table{width:100%;border-collapse:collapse;font-size:13.5px}
-  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
-  th{color:var(--dim);font-weight:600}
-  .badge{padding:2px 9px;border-radius:20px;font-size:12px;font-weight:700}
-  .b-OK{background:#132b19;color:var(--accent)} .b-SKIP{background:#1c232e;color:var(--dim)}
-  .b-PARTIAL{background:#2a2111;color:var(--warn)} .b-FAIL,.b-TIMEOUT{background:#2b1414;color:var(--danger)}
-  .muted{color:var(--dim);font-size:12.5px;margin-top:10px;word-break:break-all}
-  a{color:var(--accent2)}
+}
+*{box-sizing:border-box}
+html,body{min-height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/20px var(--sans);-webkit-font-smoothing:antialiased}
+button,input,textarea{font:inherit;color:inherit}
+a{color:inherit}
+.ic{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)}
+.hidden{display:none!important}
+:focus-visible{outline:2px solid var(--info);outline-offset:2px;border-radius:6px}
+
+/* ---------- shell ---------- */
+.shell{display:grid;grid-template-columns:264px minmax(0,1fr);min-height:100vh}
+.side{background:var(--side);border-right:1px solid var(--line);padding:16px 12px;display:flex;flex-direction:column;gap:20px;position:sticky;top:0;height:100vh;overflow:auto}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 0}
+.brand-mark{width:20px;height:20px;border-radius:6px;background:var(--raised);display:grid;place-items:center;box-shadow:inset 0 0 0 1px var(--line-2)}
+.brand-mark i{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.brand-mark.live i{background:var(--accent)}
+.brand-name{font:600 16px/20px var(--mono)}
+.brand-sub{font-size:12px;line-height:16px;color:var(--muted);padding:0 8px;margin-top:-12px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:36px;padding:0 16px;border-radius:8px;border:0;cursor:pointer;font-weight:500;white-space:nowrap;transition:background-color .15s var(--ease),color .15s var(--ease),transform .12s var(--ease)}
+.btn:active{transform:scale(.98)}
+.btn-primary{background:var(--btn);color:var(--btn-ink)}
+.btn-primary:hover{background:color-mix(in srgb,var(--btn) 88%,var(--bg))}
+.btn-primary:disabled{opacity:.4;cursor:not-allowed}
+.btn-quiet{background:var(--raised);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+.btn-quiet:hover{background:var(--hover)}
+.btn-bad{background:var(--bad-soft);color:var(--bad)}
+.btn-bad:hover{background:color-mix(in srgb,var(--bad) 20%,transparent)}
+.btn-bad:disabled{opacity:.5;cursor:default}
+.btn-sm{height:28px;padding:0 10px;font-size:13px;border-radius:6px;gap:6px}
+.btn-lg{height:44px;padding:0 20px;font-size:15px}
+.side .btn-primary{width:100%}
+.side-label{font-size:12px;line-height:16px;color:var(--muted);padding:0 8px;margin:0 0 8px}
+.runs{display:flex;flex-direction:column;gap:2px}
+.run-row{display:grid;grid-template-columns:8px minmax(0,1fr);gap:10px;align-items:center;padding:6px 8px;border-radius:8px;cursor:pointer;background:transparent;border:0;text-align:left;width:100%;transition:background-color .15s var(--ease)}
+.run-row:hover{background:var(--hover)}
+.run-row.active{background:var(--raised);box-shadow:inset 0 0 0 1px var(--line)}
+.run-row .d{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-row .m{font:12px/16px var(--mono);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.dot.running{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.dot.done{background:var(--accent)} .dot.problem{background:var(--warn)} .dot.stopped{background:var(--muted)}
+.side-foot{margin-top:auto;display:flex;flex-direction:column;gap:12px}
+.tools-box{background:var(--card);border-radius:10px;box-shadow:inset 0 0 0 1px var(--line);padding:12px}
+.tools-box .top{display:flex;justify-content:space-between;align-items:baseline;font-size:13px}
+.tools-box .n{font:500 13px var(--mono)}
+.tools-box .bar{height:4px;border-radius:2px;background:var(--raised);margin-top:8px;overflow:hidden}
+.tools-box .bar i{display:block;height:100%;background:var(--accent);border-radius:2px}
+.tools-box .miss{font-size:12px;color:var(--muted);margin-top:8px;line-height:16px;overflow-wrap:anywhere}
+.seg{display:grid;grid-template-columns:1fr 1fr;background:var(--card);border-radius:8px;padding:2px;box-shadow:inset 0 0 0 1px var(--line)}
+.seg button{border:0;background:transparent;border-radius:6px;height:28px;cursor:pointer;color:var(--text-2);font-size:13px}
+.seg button[aria-pressed="true"]{background:var(--raised);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+
+.main{padding:24px 32px 64px;min-width:0;max-width:1600px}
+.page-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+.page-title{font-size:24px;line-height:32px;font-weight:500;margin:0;overflow-wrap:anywhere}
+.page-sub{color:var(--text-2);margin:4px 0 0}
+.notice{display:flex;gap:10px;align-items:flex-start;color:var(--text-2);background:var(--warn-soft);border-radius:10px;padding:12px 14px;margin-bottom:24px;font-size:13px;line-height:20px}
+.notice .ic{color:var(--warn);margin-top:2px}
+.notice b{color:var(--text);font-weight:500}
+
+/* ---------- setup ---------- */
+.setup{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:20px;align-items:start}
+.card{background:var(--card);border-radius:14px;box-shadow:inset 0 0 0 1px var(--line);padding:24px}
+.card-title{font-size:14px;font-weight:500;margin:0 0 4px}
+.field{margin-bottom:24px}
+.field:last-child{margin-bottom:0}
+.label{display:block;font-weight:500;margin-bottom:8px}
+.hint{font-size:13px;color:var(--muted);margin-top:8px}
+.hint.err{color:var(--bad)} .hint.ok{color:var(--accent)}
+.input,textarea{width:100%;background:var(--raised);border:0;box-shadow:inset 0 0 0 1px var(--line);border-radius:8px;padding:0 12px;height:40px;font-size:15px;transition:box-shadow .15s var(--ease)}
+textarea{height:auto;min-height:88px;padding:10px 12px;font:13px/20px var(--mono);resize:vertical}
+.input:focus,textarea:focus{outline:none;box-shadow:inset 0 0 0 1px var(--line-2),0 0 0 3px rgba(122,167,232,.25)}
+.input.big{height:48px;font:16px var(--mono)}
+.choices{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.choice{display:block;position:relative;padding:12px 14px 12px 40px;border-radius:10px;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line);cursor:pointer;transition:box-shadow .15s var(--ease),background-color .15s var(--ease)}
+.choice input{position:absolute;left:14px;top:15px;accent-color:var(--accent);margin:0}
+.choice b{display:block;font-weight:500}
+.choice span{color:var(--text-2);font-size:13px}
+.choice:has(input:checked){box-shadow:inset 0 0 0 1px var(--accent);background:var(--accent-soft)}
+details.adv{border-top:1px solid var(--line);padding-top:16px}
+details.adv summary{cursor:pointer;color:var(--text-2);font-weight:500;list-style:none;display:inline-flex;align-items:center;gap:8px}
+details.adv summary::-webkit-details-marker{display:none}
+details.adv summary .ic{transition:transform .15s var(--ease)}
+details.adv[open] summary .ic{transform:rotate(90deg)}
+details.adv .inner{padding-top:20px}
+.check{display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+.check input{width:16px;height:16px;margin:2px 0 0;accent-color:var(--accent);flex:none}
+.form-foot{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-top:24px;padding-top:20px;border-top:1px solid var(--line)}
+.form-msg{font-size:13px;color:var(--text-2);margin-top:12px;min-height:20px} .form-msg.err{color:var(--bad)}
+.where{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:10px;align-items:start;margin-top:12px;padding:12px;border-radius:10px;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line)}
+.where>.ic{color:var(--muted);margin-top:2px}
+.where-t{font-size:13px;font-weight:500}
+.where-p{font-size:12px;line-height:18px;margin-top:4px;overflow-wrap:anywhere}
+.where-p i{font-style:normal;color:var(--muted)}
+.plan-list{list-style:none;margin:12px 0 0;padding:0}
+.plan-list li{display:grid;grid-template-columns:24px minmax(0,1fr);gap:8px;padding:8px 0;border-top:1px solid var(--line)}
+.plan-list li.off .t{color:var(--muted)}
+.plan-list .no{font:12px/20px var(--mono);color:var(--muted)}
+.plan-list .t{font-size:13px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+.chip{font:12px/18px var(--mono);padding:0 6px;border-radius:4px;background:var(--raised);color:var(--text-2);box-shadow:inset 0 0 0 1px var(--line)}
+.chip.missing{color:var(--muted);text-decoration:line-through;background:transparent}
+.chip.note{color:var(--muted);background:transparent;box-shadow:none;padding:0}
+.chip.run{color:var(--accent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent)}
+.chip.ok{color:var(--text)} .chip.fail{color:var(--bad);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bad) 40%,transparent)}
+
+/* ---------- scan view ---------- */
+.status{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;border-radius:999px;font-size:12px;font-weight:500;background:var(--raised);color:var(--text-2)}
+.status.running,.status.done{background:var(--accent-soft);color:var(--accent)}
+.status.problem{background:var(--warn-soft);color:var(--warn)}
+.meta{display:flex;flex-wrap:wrap;gap:4px 16px;color:var(--text-2);font-size:13px;margin-top:8px}
+.meta span{display:inline-flex;align-items:center;gap:6px}
+.meta .mono{font-size:12px;color:var(--muted)}
+.infogrid{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-bottom:16px}
+.info{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:10px;align-items:center;background:var(--card);border-radius:10px;box-shadow:inset 0 0 0 1px var(--line);padding:8px 8px 8px 12px}
+.info>.ic{color:var(--muted)}
+.info .p{font:12px/18px var(--mono);color:var(--text);overflow-wrap:anywhere}
+.info .l{font-size:12px;line-height:16px;color:var(--muted)}
+.progress{margin-bottom:20px}
+.segs{display:grid;gap:3px;grid-auto-flow:column;grid-auto-columns:1fr;height:6px}
+.segs i{border-radius:2px;background:var(--raised)}
+.segs i.running{background:color-mix(in srgb,var(--accent) 45%,var(--raised))}
+.segs i.OK{background:var(--accent)} .segs i.SKIP,.segs i.STOPPED{background:var(--line-2)}
+.segs i.PARTIAL{background:var(--warn)} .segs i.FAIL,.segs i.TIMEOUT{background:var(--bad)}
+.progress .row{display:flex;justify-content:space-between;gap:12px;margin-top:8px;font-size:13px;color:var(--text-2);flex-wrap:wrap}
+.progress .now{color:var(--text)}
+.progress .nx{color:var(--muted)}
+.work{display:grid;grid-template-columns:360px minmax(0,1fr);gap:16px;align-items:start}
+.panel{background:var(--card);border-radius:14px;box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
+.panel-head{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);min-height:48px}
+.panel-head h3{font-size:14px;font-weight:500;margin:0;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.term .panel-head{flex-wrap:wrap;row-gap:8px}
+.steps{list-style:none;margin:0;padding:0}
+.step{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:10px;padding:10px 16px;align-items:start}
+.step + .step{border-top:1px solid var(--line)}
+.step .si{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;color:var(--muted);box-shadow:inset 0 0 0 1.5px var(--line-2)}
+.step .si .ic{width:12px;height:12px;stroke-width:2.4}
+.step.OK .si{background:var(--accent);color:var(--accent-ink);box-shadow:none}
+.step.FAIL .si,.step.TIMEOUT .si{background:var(--bad);color:#fff;box-shadow:none}
+.step.PARTIAL .si{background:var(--warn);color:#1b1300;box-shadow:none}
+.step.SKIP .si,.step.STOPPED .si{background:var(--raised);box-shadow:none}
+.step.running{background:var(--accent-soft)}
+.step.running .si{box-shadow:none;color:var(--accent)}
+.step.running .si .ic{width:20px;height:20px;stroke-width:2;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.step.running .si .ic{animation:none}}
+.step .st{font-size:13px;line-height:20px}
+.step.waiting .st,.step.SKIP .st,.step.STOPPED .st{color:var(--text-2)}
+.step .tt{font:12px/16px var(--mono);color:var(--muted)}
+.step .dt{font:12px/16px var(--mono);color:var(--muted);margin-top:6px;overflow-wrap:anywhere}
+.step .tm{font:12px/20px var(--mono);color:var(--muted);text-align:right;white-space:nowrap}
+.step .tm.next{font-family:var(--sans);color:var(--info)}
+
+/* the console: the one rich moment */
+.term{background:var(--term);border-radius:14px;box-shadow:inset 0 0 0 1px rgba(237,237,237,.08);color:#d7d7db;overflow:hidden;min-width:0}
+.term .panel-head{border-bottom:1px solid var(--term-line)}
+.term .panel-head h3{color:#ededed}
+.term .panel-head h3 .ic{color:#85858b}
+.tabs{display:flex;gap:2px;background:rgba(255,255,255,.04);border-radius:8px;padding:2px}
+.tabs button{border:0;background:transparent;color:#a1a1a6;height:24px;padding:0 10px;border-radius:6px;font-size:12px;cursor:pointer}
+.tabs button[aria-pressed="true"]{background:rgba(255,255,255,.09);color:#ededed}
+.term-body{height:640px;overflow:auto;padding:4px 0 16px;font:12px/20px var(--mono);color:#c8c8cc}
+.ln{display:grid;grid-template-columns:64px minmax(0,1fr);gap:8px;padding:0 16px}
+.ln .ts{color:#56565c;user-select:none}
+.ln .tx{overflow-wrap:anywhere;white-space:pre-wrap;min-width:0}
+.ln.div{margin-top:12px;padding-top:12px;padding-bottom:4px;border-top:1px solid var(--term-line)}
+.ln.div:first-child{margin-top:4px;border-top:0}
+.ln.div .tx{color:#ededed;font-family:var(--sans);font-size:13px;font-weight:500}
+.ln.div .num{color:#85858b;font-family:var(--mono);font-size:12px;font-weight:400}
+.ln.div .tag{color:#56565c;font-family:var(--mono);font-size:12px;font-weight:400}
+.c-prompt{color:#4cc38a}
+.c-tool{color:#ededed;font-weight:600}
+.c-arg{color:#a9a9b0}
+.c-res{color:#85858b}
+.c-ok{color:#4cc38a} .c-bad{color:#ff6b6f} .c-warn{color:#e2b45a}
+.pv{color:#7d7d84;padding-left:12px;border-left:1px solid rgba(237,237,237,.1);margin-left:2px}
+.pv.err{color:#c98a8c}
+.c-arrow{color:#4cc38a}
+.c-file{color:#ededed;text-decoration:underline;text-decoration-color:rgba(237,237,237,.25);text-underline-offset:2px}
+.c-file:hover{text-decoration-color:#ededed}
+.c-path{color:#6b6b72}
+.c-http{color:#7d7d84}
+.c-code2,.c-code3{color:#a1a1a6} .c-code4,.c-code5,.c-code0{color:#e2b45a}
+.term-body[data-filter="cmd"] .k-http,.term-body[data-filter="cmd"] .k-file,.term-body[data-filter="cmd"] .k-blocked,.term-body[data-filter="cmd"] .k-info{display:none}
+.term-body[data-filter="file"] .k-http,.term-body[data-filter="file"] .k-cmd,.term-body[data-filter="file"] .k-blocked,.term-body[data-filter="file"] .k-info{display:none}
+.term-body[data-filter="http"] .k-cmd,.term-body[data-filter="http"] .k-file,.term-body[data-filter="http"] .k-info{display:none}
+.term-empty{color:#85858b;padding:16px}
+.term-foot{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 16px;border-top:1px solid var(--term-line);font-size:12px;color:#85858b;flex-wrap:wrap}
+.term-foot label{display:flex;gap:6px;align-items:center;cursor:pointer}
+.term-foot input{accent-color:#4cc38a;margin:0}
+.copy{border:0;background:transparent;color:inherit;cursor:pointer;padding:2px;margin-left:4px;border-radius:4px;display:inline-grid;place-items:center;vertical-align:-3px;opacity:.55}
+.copy:hover{opacity:1;background:rgba(255,255,255,.07)}
+.copy .ic{width:14px;height:14px}
+
+/* results */
+.section-title{font-size:16px;font-weight:500;margin:32px 0 12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(184px,1fr));gap:8px}
+.stat{background:var(--card);border-radius:12px;box-shadow:inset 0 0 0 1px var(--line);padding:16px}
+.stat .l{font-size:13px;color:var(--text-2)}
+.stat .v{font:500 28px/32px var(--sans);font-variant-numeric:tabular-nums;margin-top:8px}
+.stat .h{font-size:12px;color:var(--muted);margin-top:4px;line-height:16px}
+.stat.lead .v{color:var(--warn)}
+.result-msg{color:var(--text-2);margin:0 0 12px}
+.ftable{width:100%;border-collapse:collapse}
+.ftable th{font-size:12px;font-weight:400;color:var(--muted);text-align:left;padding:10px 16px;border-bottom:1px solid var(--line)}
+.ftable td{padding:10px 16px;border-bottom:1px solid var(--line);vertical-align:top}
+.ftable tr:last-child td{border-bottom:0}
+.ftable tr:hover td{background:color-mix(in srgb,var(--hover) 60%,transparent)}
+.ftable .fn{font-weight:500}
+.ftable tr.empty .fn,.ftable tr.empty .num{color:var(--muted);font-weight:400}
+.ftable .fp{font:12px/16px var(--mono);color:var(--muted);overflow-wrap:anywhere;margin-top:2px}
+.ftable .num{font:12px/20px var(--mono);color:var(--text-2);text-align:right;white-space:nowrap}
+.ftable .act{display:flex;gap:2px;justify-content:flex-end}
+.ftable .act a,.ftable .act button{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 8px;border-radius:6px;font-size:12px;color:var(--text-2);text-decoration:none;background:transparent;border:0;cursor:pointer;white-space:nowrap}
+.ftable .act a:hover,.ftable .act button:hover{background:var(--hover);color:var(--text)}
+.ftable .act .ic{width:14px;height:14px}
+details.raw{margin-top:24px}
+details.raw summary{cursor:pointer;color:var(--text-2);font-size:13px}
+pre.rawlog{background:var(--term);color:#c8c8cc;border-radius:10px;padding:12px 16px;font:12px/18px var(--mono);max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0}
+.toast{position:fixed;bottom:20px;left:50%;transform:translate(-50%,8px);background:var(--btn);color:var(--btn-ink);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .18s var(--ease),transform .18s var(--ease);z-index:10}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+
+@media (max-width:1240px){.setup{grid-template-columns:1fr}.work{grid-template-columns:1fr}.term-body{height:520px}}
+@media (max-width:820px){
+  .shell{grid-template-columns:1fr}
+  .side{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);gap:12px;padding:12px 16px 16px}
+  .brand-sub{display:none}
+  .runs{max-height:152px;overflow:auto}
+  .side-foot{margin-top:0;flex-direction:row;align-items:center}
+  .tools-box{flex:1;padding:8px 12px}
+  .tools-box .bar,.tools-box .miss{display:none}
+  .seg{flex:1}
+  .info,.where{grid-template-columns:16px minmax(0,1fr)}
+  .info .btn,.where .btn{grid-column:2;justify-self:start}
+  .main{padding:20px 16px 48px}
+  .card{padding:20px}
+  .choices{grid-template-columns:1fr}
+  .ln{grid-template-columns:1fr;gap:0;padding:0 12px}
+  .ln .ts{display:none}
+  .term-body{height:460px}
+  .ftable .hide-sm{display:none}
+  .ftable td,.ftable th{padding:10px 12px}
+}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header><span class="logo">🐞</span><h1>Bugbro</h1></header>
-  <p class="sub">A friendly local control panel for your recon scanner. Runs on your own machine only.</p>
-
-  <div class="warn">⚠️ <b>Only scan targets you own or are explicitly allowed to test.</b>
-     Scanning other people's websites without written permission is illegal in most countries.</div>
-
-  <div class="card">
-    <div class="row">
-      <div>
-        <label for="domain">Target domain</label>
-        <input id="domain" type="text" placeholder="example.com" autocomplete="off" spellcheck="false">
+<div class="shell">
+  <!-- ================= sidebar ================= -->
+  <aside class="side">
+    <div class="brand"><span class="brand-mark" id="brand-mark"><i></i></span><span class="brand-name">bugbro</span></div>
+    <div class="brand-sub" data-t="tagline"></div>
+    <button class="btn btn-primary" id="new-btn" type="button"></button>
+    <div>
+      <p class="side-label" data-t="scans"></p>
+      <div class="runs" id="runs"></div>
+      <p class="side-label hidden" id="runs-empty" data-t="no_scans"></p>
+    </div>
+    <div class="side-foot">
+      <div class="tools-box">
+        <div class="top"><span data-t="tools"></span><span class="n" id="tools-n">–</span></div>
+        <div class="bar"><i id="tools-bar" style="width:0"></i></div>
+        <div class="miss" id="tools-miss"></div>
       </div>
-      <div style="max-width:200px">
-        <label for="mode">Scan depth</label>
-        <select id="mode">
-          <option value="quick">Quick — fast, light</option>
-          <option value="deep">Deep — thorough, slower</option>
-        </select>
-      </div>
-      <div style="max-width:220px">
-        <label>&nbsp;</label>
-        <label class="check"><input id="nokatana" type="checkbox" checked> Skip katana (faster)</label>
+      <div class="seg" role="group" aria-label="Language">
+        <button type="button" id="lang-en">English</button>
+        <button type="button" id="lang-hl">Hinglish</button>
       </div>
     </div>
-    <div class="btns">
-      <button id="run" class="run">▶ Run scan</button>
-      <button id="stop" class="stop" disabled>■ Stop</button>
-    </div>
-    <div class="status" id="status"></div>
-  </div>
+  </aside>
 
-  <div class="card">
-    <label>Live output</label>
-    <pre class="log" id="log">The scan log will appear here…</pre>
-    <div class="results" id="results">
-      <label style="margin-top:16px">Summary</label>
-      <table><thead><tr><th>Step</th><th>Status</th><th>Details</th></tr></thead>
-        <tbody id="resbody"></tbody></table>
-      <div class="muted" id="outdir"></div>
-    </div>
-  </div>
+  <!-- ================= main ================= -->
+  <main class="main">
+    <div class="notice" id="notice"></div>
 
-  <p class="sub" style="text-align:center">Bugbro · for authorised security testing & learning only</p>
+    <!-- ---------- new scan ---------- -->
+    <section id="view-new">
+      <div class="page-head"><div><h1 class="page-title" data-t="new_title"></h1><p class="page-sub" data-t="new_sub"></p></div></div>
+      <div class="setup">
+        <div class="card">
+          <div class="field">
+            <label class="label" for="domain" data-t="q_site"></label>
+            <input class="input big" id="domain" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="example.com">
+            <div class="hint" id="domain-hint"></div>
+          </div>
+          <div class="field">
+            <span class="label" data-t="q_type"></span>
+            <div class="choices">
+              <label class="choice"><input type="radio" name="mode" value="quick" checked><b data-t="quick"></b><span data-t="quick_desc"></span></label>
+              <label class="choice"><input type="radio" name="mode" value="deep"><b data-t="deep"></b><span data-t="deep_desc"></span></label>
+            </div>
+          </div>
+          <details class="adv" id="adv">
+            <summary><svg class="ic" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg><span data-t="advanced"></span></summary>
+            <div class="inner">
+              <div class="field"><label class="check"><input type="checkbox" id="crawl"><span data-t="crawl"></span></label></div>
+              <div class="field">
+                <label class="label" for="exclude" data-t="exclude"></label>
+                <textarea id="exclude" spellcheck="false" placeholder="admin.example.com&#10;status.example.com"></textarea>
+                <div class="hint" data-t="exclude_hint"></div>
+              </div>
+              <div class="field">
+                <label class="label" for="scope" data-t="scope"></label>
+                <textarea id="scope" spellcheck="false" placeholder="+ example.com&#10;+ *.example.com&#10;- admin.example.com"></textarea>
+                <div class="hint" data-t="scope_hint"></div>
+              </div>
+              <div class="field">
+                <label class="label" for="rate" data-t="rate"></label>
+                <input class="input" id="rate" type="number" min="1" max="100" style="max-width:160px">
+                <div class="hint" data-t="rate_hint"></div>
+              </div>
+            </div>
+          </details>
+          <div class="form-foot">
+            <label class="check" style="flex:1 1 300px"><input type="checkbox" id="permission"><span data-t="permission"></span></label>
+            <button class="btn btn-primary btn-lg" id="start" type="button"><svg class="ic" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg><span data-t="start"></span></button>
+          </div>
+          <div class="form-msg" id="form-msg" role="status"></div>
+          <div class="where">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            <div style="min-width:0">
+              <div class="where-t" data-t="where_title"></div>
+              <div class="where-p mono" id="runs-dir"></div>
+              <div class="hint" style="margin-top:4px" data-t="where_sub"></div>
+            </div>
+            <button class="btn btn-quiet btn-sm" id="copy-runs" type="button"></button>
+          </div>
+        </div>
+        <div class="card">
+          <p class="card-title" data-t="plan_title"></p>
+          <div class="hint" style="margin-top:0" data-t="plan_sub"></div>
+          <ol class="plan-list" id="plan-preview"></ol>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------- a scan ---------- -->
+    <section id="view-run" class="hidden">
+      <div class="page-head">
+        <div style="min-width:0">
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><h1 class="page-title mono" id="r-domain"></h1><span class="status" id="r-status"></span></div>
+          <div class="meta" id="r-meta"></div>
+        </div>
+        <button class="btn btn-bad" id="stop" type="button"><svg class="ic" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span data-t="stop"></span></button>
+      </div>
+
+      <div class="infogrid">
+        <div class="info">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          <div style="min-width:0"><div class="l" data-t="saved_in"></div><div class="p" id="r-folder"></div></div>
+          <button class="btn btn-quiet btn-sm" id="copy-folder" type="button"></button>
+        </div>
+        <div class="info">
+          <svg class="ic" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+          <div style="min-width:0"><div class="l" data-t="full_cmd"></div><div class="p" id="r-command"></div></div>
+          <button class="btn btn-quiet btn-sm" id="copy-cmd" type="button"></button>
+        </div>
+      </div>
+
+      <div class="progress">
+        <div class="segs" id="r-segs"></div>
+        <div class="row"><span><span class="now" id="r-now"></span><span class="nx" id="r-next"></span></span><span id="r-count" class="mono"></span></div>
+      </div>
+
+      <div class="work">
+        <div class="panel">
+          <div class="panel-head"><h3 data-t="pipeline"></h3><span class="muted mono" style="font-size:12px" id="r-mode"></span></div>
+          <ol class="steps" id="r-steps"></ol>
+        </div>
+        <div class="term">
+          <div class="panel-head">
+            <h3><svg class="ic" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg><span data-t="console"></span></h3>
+            <div class="tabs" role="group" aria-label="Filter">
+              <button type="button" data-f="all" aria-pressed="true"></button>
+              <button type="button" data-f="cmd" aria-pressed="false"></button>
+              <button type="button" data-f="file" aria-pressed="false"></button>
+              <button type="button" data-f="http" aria-pressed="false"></button>
+            </div>
+          </div>
+          <div class="term-body" id="term" data-filter="all"></div>
+          <div class="term-foot">
+            <span id="term-stats"></span>
+            <label><input type="checkbox" id="autoscroll" checked><span data-t="follow"></span></label>
+          </div>
+        </div>
+      </div>
+
+      <div id="results" class="hidden">
+        <h2 class="section-title" data-t="results"></h2>
+        <p class="result-msg" id="r-result-msg"></p>
+        <div class="stats" id="r-stats"></div>
+        <h2 class="section-title" data-t="files"></h2>
+        <div class="panel">
+          <table class="ftable">
+            <thead><tr><th data-t="f_file"></th><th class="hide-sm" style="text-align:right" data-t="f_lines"></th><th class="hide-sm" style="text-align:right" data-t="f_size"></th><th></th></tr></thead>
+            <tbody id="r-files"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <details class="raw"><summary data-t="rawlog"></summary><pre class="rawlog" id="rawlog"></pre></details>
+    </section>
+  </main>
 </div>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
+"use strict";
+const TOKEN = document.querySelector('meta[name="bugbro-token"]').content;
 const $ = id => document.getElementById(id);
-let runId = null, timer = null;
 
-function setStatus(cls, text){ $("status").innerHTML = `<span class="dot ${cls}"></span>${text}`; }
+/* ---------------- words: English + Hinglish ---------------- */
+const T = {
+en: {
+  tagline: "Local recon for websites you may test",
+  new_scan: "New scan", scans: "Scans", no_scans: "No scans yet",
+  tools: "Tools ready", tools_missing: "Missing: {m}. Vaptools installs them", tools_all: "Every tool is installed",
+  notice: "<b>Only scan websites you own or have written permission to test</b>, like a bug bounty program that lists the site as in scope. Scanning other websites can be illegal.",
+  new_title: "New scan", new_sub: "Bugbro runs real recon tools one by one and saves every result on this computer",
+  q_site: "Website", site_hint: "Just the name, like example.com. A full link works too",
+  site_bad: "That isn't a website name. Example: example.com", site_ok: "Will scan {d}",
+  q_type: "Scan depth", quick: "Quick", quick_desc: "Fewer checks, usually 5–20 minutes. Good first run",
+  deep: "Deep", deep_desc: "Every scanner, including nuclei, dalfox and sqlmap. An hour or more",
+  advanced: "Advanced options",
+  crawl: "Also crawl with katana. Finds more links, sends more requests",
+  exclude: "Never touch these sub-websites", exclude_hint: "One per line, from the program's out-of-scope list",
+  scope: "Program scope", scope_hint: "One rule per line. + allowed, - not allowed, *.example.com covers every sub-website. Nothing outside it is touched",
+  rate: "Speed limit", rate_hint: "Requests per second. Leave empty for normal speed",
+  permission: "I own this website, or I have written permission to test it",
+  start: "Start scan", starting: "Starting", need_perm: "Tick the permission box first",
+  no_server: "Can't reach Bugbro. Is the terminal running serve.py still open?",
+  busy: "A scan is already running. Showing it",
+  where_title: "Where results are saved", where_sub: "Each scan gets its own folder here. Every tool writes its output as a text file inside it",
+  plan_title: "What will run", plan_sub: "Each step and its tools, in order. Crossed-out tools aren't installed and are skipped",
+  deep_only: "deep scan only", builtin: "built into Bugbro",
+  stop: "Stop", stopping: "Stopping",
+  st_running: "Running", st_done: "Finished", st_stopped: "Stopped", st_problem: "Finished with problems",
+  m_quick: "Quick scan", m_deep: "Deep scan", started: "Started {t}", elapsed: "{t} so far", took: "Took {t}",
+  saved_in: "Results folder", full_cmd: "Command Bugbro is running", copy_path: "Copy", copied: "Copied",
+  pipeline: "Pipeline", console: "Live console", follow: "Follow new output",
+  tab_all: "All", tab_cmd: "Commands", tab_file: "Files", tab_http: "Requests",
+  waiting_first: "Waiting for the first step",
+  now: "Now: {s}", next: "  ·  Next: {s}", done_all: "All steps finished", step_of: "Step {a} of {b}",
+  s_waiting: "Waiting", s_next: "Next", s_running: "Running", s_OK: "Done", s_SKIP: "Skipped", s_PARTIAL: "Partly done",
+  s_FAIL: "Problem", s_TIMEOUT: "Time limit", s_STOPPED: "Stopped",
+  c_saved: "saved", c_appended: "added to", c_lines: "{n} lines", c_line: "1 line", c_stdin: "input: {n}",
+  c_exit: "exit {n}", c_timeout: "timed out", c_blocked: "kept out of scope: {n}", c_http_more: "{n} more requests not listed",
+  c_plan: "Plan: {n} steps · mode {m}", c_folder: "Saving into {p}", c_scope: "Scope file {s}",
+  c_finished: "Scan finished, exit code {n}", c_report: "Report: {p}",
+  stats_line: "{c} commands · {f} files · {h} requests",
+  results: "Results",
+  res_ok: "Scan finished. Amber numbers are leads to check by hand, not confirmed bugs",
+  res_stopped: "You stopped the scan. Everything found so far is saved",
+  res_problem: "Scan finished, but some steps had problems. The pipeline shows which",
+  files: "Saved files", f_file: "File and full path", f_lines: "Lines", f_size: "Size", open: "Open", download: "Download",
+  rawlog: "Raw log"
+},
+hl: {
+  tagline: "Jin websites ki permission hai, unka local recon",
+  new_scan: "Naya scan", scans: "Scans", no_scans: "Abhi tak koi scan nahi",
+  tools: "Tools ready", tools_missing: "Missing: {m}. Vaptools se install karo", tools_all: "Saare tools installed hain",
+  notice: "<b>Sirf wahi website scan karo jo tumhari hai ya jiski likhit permission hai</b>, jaise bug bounty program jisme site in scope likhi ho. Bina permission dusron ki website scan karna illegal ho sakta hai.",
+  new_title: "Naya scan", new_sub: "Bugbro asli recon tools ek-ek karke chalata hai aur har result isi computer pe save karta hai",
+  q_site: "Website", site_hint: "Sirf naam likho, jaise example.com. Poora link bhi chalega",
+  site_bad: "Ye website ka naam nahi lag raha. Example: example.com", site_ok: "{d} scan hogi",
+  q_type: "Kitna deep scan", quick: "Quick", quick_desc: "Kam checks, aam taur pe 5–20 minute. Pehli baar ke liye best",
+  deep: "Deep", deep_desc: "Saare scanners, nuclei, dalfox aur sqlmap ke saath. Ek ghanta ya zyada",
+  advanced: "Advanced options",
+  crawl: "katana se crawl bhi karo. Zyada links milenge, par requests bhi zyada jayengi",
+  exclude: "In sub-websites ko kabhi mat chhuna", exclude_hint: "Ek line me ek, program ki out-of-scope list se",
+  scope: "Program ka scope", scope_hint: "Har line me ek rule. + allowed, - not allowed, *.example.com matlab saari sub-websites. Iske bahar kuch nahi chhua jayega",
+  rate: "Speed limit", rate_hint: "Requests per second. Normal speed ke liye khali chhodo",
+  permission: "Ye website meri hai, ya mere paas ise test karne ki likhit permission hai",
+  start: "Scan shuru karo", starting: "Shuru ho raha hai", need_perm: "Pehle permission wale box pe tick karo",
+  no_server: "Bugbro se connect nahi ho pa raha. serve.py wala terminal khula hai na?",
+  busy: "Ek scan pehle se chal raha hai. Wahi dikha rahe hain",
+  where_title: "Results kahan save honge", where_sub: "Har scan ka yahan apna folder banta hai. Har tool ka output usme text file ban ke save hota hai",
+  plan_title: "Kya-kya chalega", plan_sub: "Har step aur uske tools, order me. Kate hue tools installed nahi hain, wo skip honge",
+  deep_only: "sirf deep scan me", builtin: "Bugbro ke andar",
+  stop: "Roko", stopping: "Rok rahe hain",
+  st_running: "Chal raha hai", st_done: "Ho gaya", st_stopped: "Roka gaya", st_problem: "Kuch dikkaton ke saath",
+  m_quick: "Quick scan", m_deep: "Deep scan", started: "Shuru {t}", elapsed: "{t} ho gaye", took: "{t} laga",
+  saved_in: "Results ka folder", full_cmd: "Bugbro ye command chala raha hai", copy_path: "Copy", copied: "Copy ho gaya",
+  pipeline: "Pipeline", console: "Live console", follow: "Naya output follow karo",
+  tab_all: "Sab", tab_cmd: "Commands", tab_file: "Files", tab_http: "Requests",
+  waiting_first: "Pehle step ka intezaar",
+  now: "Abhi: {s}", next: "  ·  Agla: {s}", done_all: "Saare steps poore ho gaye", step_of: "Step {a} / {b}",
+  s_waiting: "Baaki", s_next: "Agla", s_running: "Chal raha", s_OK: "Ho gaya", s_SKIP: "Skip", s_PARTIAL: "Aadha hua",
+  s_FAIL: "Dikkat", s_TIMEOUT: "Time limit", s_STOPPED: "Roka gaya",
+  c_saved: "save hua", c_appended: "isme joda", c_lines: "{n} lines", c_line: "1 line", c_stdin: "input: {n}",
+  c_exit: "exit {n}", c_timeout: "time limit khatam", c_blocked: "scope ke bahar roka: {n}", c_http_more: "{n} aur requests list nahi ki",
+  c_plan: "Plan: {n} steps · mode {m}", c_folder: "Yahan save ho raha hai: {p}", c_scope: "Scope file {s}",
+  c_finished: "Scan khatam, exit code {n}", c_report: "Report: {p}",
+  stats_line: "{c} commands · {f} files · {h} requests",
+  results: "Results",
+  res_ok: "Scan ho gaya. Amber numbers leads hain, inhe khud check karo, ye confirmed bugs nahi hain",
+  res_stopped: "Tumne scan roka. Ab tak jo mila wo save hai",
+  res_problem: "Scan ho gaya, par kuch steps me dikkat aayi. Pipeline me dekho kaunse",
+  files: "Saved files", f_file: "File aur poora path", f_lines: "Lines", f_size: "Size", open: "Kholo", download: "Download",
+  rawlog: "Raw log"
+}};
 
-async function startScan(){
-  const domain = $("domain").value.trim().toLowerCase();
-  if(!domain){ setStatus("err","Please type a domain first."); return; }
-  $("run").disabled = true; $("results").style.display = "none"; $("resbody").innerHTML = "";
-  $("log").textContent = "Starting…";
-  setStatus("run","Starting scan…");
-  try{
-    const r = await fetch("/run", {method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({domain, mode:$("mode").value, no_katana:$("nokatana").checked})});
-    const j = await r.json();
-    if(j.error){ setStatus("err", j.error); $("run").disabled=false; return; }
-    runId = j.id; $("stop").disabled = false;
-    poll(); timer = setInterval(poll, 2000);
-  }catch(e){ setStatus("err","Could not reach the local server."); $("run").disabled=false; }
+const STEP_TEXT = {
+  "01_nmap":        {en:"Check the main server for open services", hl:"Main server pe kaunsi services khuli hain"},
+  "02_subdomains":  {en:"Find sub-websites in public records", hl:"Public records me sub-websites dhundho"},
+  "03_liveness":    {en:"Check which sub-websites are online", hl:"Kaunsi sub-websites online hain"},
+  "04_visual":      {en:"Profile each live site", hl:"Har live site ki details nikalo"},
+  "05_ports":       {en:"Look for open ports", hl:"Khule ports dhundho"},
+  "06_dirs":        {en:"Look for hidden folders", hl:"Chhupe folders dhundho"},
+  "07_params":      {en:"Collect links and their inputs", hl:"Links aur unke inputs collect karo"},
+  "08_enrich":      {en:"Read robots.txt, sitemaps and JavaScript", hl:"robots.txt, sitemap aur JavaScript padho"},
+  "09_regex":       {en:"Search for leaked keys and risky links", hl:"Leak hui keys aur risky links dhundho"},
+  "10_tierA":       {en:"Safe checks: CORS, redirects, SSRF and more", hl:"Safe checks: CORS, redirect, SSRF wagairah"},
+  "11_deep":        {en:"Deep scanners for XSS and SQL injection", hl:"XSS aur SQL injection ke deep scanners"},
+  "12_secretfinder":{en:"Find secrets inside JavaScript", hl:"JavaScript me chhupe secrets dhundho"},
+  "13_takeover":    {en:"Known weaknesses and subdomain takeover", hl:"Jaani-pehchaani kamzoriyan aur takeover"},
+  "14_summary":     {en:"Write the summary", hl:"Summary likho"}
+};
+const QUICK_SKIPS = new Set(["11_deep", "12_secretfinder", "13_takeover"]);
+const BUILTIN = new Set(["bugbro", "crt.sh"]);
+
+const METRICS = [
+  {k:"subdomains_total", lead:false, en:["Sub-websites found","Names under the target"], hl:["Sub-websites mili","Target ke neeche ke naam"]},
+  {k:"subdomains_alive", lead:false, en:["Online","Answered over HTTP"], hl:["Online","HTTP pe jawab diya"]},
+  {k:"parameters_in_scope", lead:false, en:["Links with inputs","Worth testing by hand"], hl:["Input wale links","Haath se test karne layak"]},
+  {k:"nuclei_findings", lead:true, en:["Known-issue matches","From nuclei templates"], hl:["Known issues","nuclei templates se"]},
+  {k:"cors_dangerous", lead:true, en:["Risky CORS","Other sites may read data"], hl:["Risky CORS","Dusri sites data padh sakti hain"]},
+  {k:"takeovers", lead:true, en:["Possible takeovers","Sub-websites someone could claim"], hl:["Possible takeovers","Koi aur claim kar sakta hai"]},
+  {k:"traversal_hits", lead:true, en:["Path traversal","Files it shouldn't serve"], hl:["Path traversal","Jo files nahi dikhni chahiye"]},
+  {k:"cache_anomalies", lead:true, en:["Cache oddities","Possible cache poisoning"], hl:["Cache gadbad","Shayad cache poisoning"]},
+  {k:"jwt_tokens", lead:true, en:["Login tokens seen","JWTs in responses"], hl:["Login tokens dikhe","Responses me JWT"]},
+  {k:"out_of_scope_requests_blocked", lead:false, en:["Kept out of scope","Bugbro refused these"], hl:["Scope ke bahar roka","Bugbro ne mana kiya"]}
+];
+
+const KEY_FILES = {
+  "subdomains/subdomains_alive.txt": {en:"Live websites", hl:"Live websites"},
+  "subdomains/cleaned_subdomains.txt": {en:"All sub-websites", hl:"Saari sub-websites"},
+  "nuclei_findings.txt": {en:"Known-issue matches (nuclei)", hl:"Known issues (nuclei)"},
+  "cors_findings.txt": {en:"CORS checks", hl:"CORS checks"},
+  "secret.txt": {en:"Possible secrets in JavaScript", hl:"JavaScript me possible secrets"},
+  "takeovers.txt": {en:"Possible takeovers", hl:"Possible takeovers"},
+  "open_redirects.txt": {en:"Open redirect checks", hl:"Open redirect checks"},
+  "xss_dalfox.txt": {en:"XSS scanner results (dalfox)", hl:"XSS scanner results (dalfox)"},
+  "fuzz.txt": {en:"Links to test by hand", hl:"Haath se test karne wale links"},
+  "parameter_files/all_parameters.txt": {en:"All links with inputs", hl:"Input wale saare links"},
+  "port_scanning/naabu.txt": {en:"Open ports (naabu)", hl:"Khule ports (naabu)"},
+  "out_of_scope_skipped.txt": {en:"Kept out of scope", hl:"Scope ke bahar roka"},
+  "summary.json": {en:"Summary", hl:"Summary"},
+  "report.json": {en:"Full report", hl:"Poori report"}
+};
+
+const ICON = {
+  check: '<path d="M20 6 9 17l-5-5"/>', x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>', minus: '<path d="M5 12h14"/>',
+  loader: '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  open: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+  gauge: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>'
+};
+function icon(name) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("class", "ic"); s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("aria-hidden", "true"); s.innerHTML = ICON[name];
+  return s;
 }
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 
-async function poll(){
-  if(!runId) return;
-  try{
-    const r = await fetch("/status?id=" + runId);
-    const j = await r.json();
-    if(j.log !== undefined){
-      const el = $("log"); const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
-      el.textContent = j.log || "(no output yet)";
-      if(atBottom) el.scrollTop = el.scrollHeight;
-    }
-    if(j.running){ setStatus("run","Scanning " + j.domain + " … (this can take a while)"); }
-    else {
-      clearInterval(timer); timer=null; $("run").disabled=false; $("stop").disabled=true;
-      const ok = j.returncode === 0;
-      setStatus(ok?"ok":"err", ok ? "Finished ✓" : "Finished (some steps failed or were stopped)");
-      showReport(j);
-    }
-  }catch(e){ /* keep polling */ }
+/* ---------------- state ---------------- */
+let lang = "en";
+try { lang = localStorage.getItem("bugbro_lang") === "hl" ? "hl" : "en"; } catch (e) {}
+let STEPS = [], TOOLS = {installed: [], missing: []}, RUNS = [], RUNS_DIR = "", HOME = "";
+const R = {id: null, data: null, ev: 0, hl: 0, events: [], cmds: {}, timer: null, files: null, follow: true};
+
+function t(key, vars) {
+  let s = (T[lang] && T[lang][key] != null) ? T[lang][key] : (T.en[key] != null ? T.en[key] : key);
+  if (vars) for (const k in vars) s = s.split("{" + k + "}").join(String(vars[k]));
+  return s;
 }
+function stepName(tag, fallback) { return (STEP_TEXT[tag] || {})[lang] || fallback || tag; }
+async function api(path, body) {
+  const opt = body ? {method: "POST", headers: {"Content-Type": "application/json", "X-Bugbro-Token": TOKEN}, body: JSON.stringify(body)}
+                   : {headers: {"X-Bugbro-Token": TOKEN}};
+  const r = await fetch(path, opt);
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  return {ok: r.ok, status: r.status, data: j};
+}
+function toast(msg) { const x = $("toast"); x.textContent = msg; x.classList.add("show"); clearTimeout(x._t); x._t = setTimeout(() => x.classList.remove("show"), 1400); }
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast(t("copied")); }
+  catch (e) { window.prompt(t("copy_path"), text); }
+}
+function copyBtn(text) { const b = el("button", "copy"); b.type = "button"; b.title = t("copy_path") + ": " + text; b.setAttribute("aria-label", t("copy_path")); b.append(icon("copy")); b.onclick = () => copyText(text); return b; }
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec || 0)); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  if (h) return h + "h " + String(m).padStart(2, "0") + "m"; if (m) return m + "m " + String(s).padStart(2, "0") + "s"; return s + "s";
+}
+function fmtSecs(x) { x = Number(x) || 0; return x < 10 ? x.toFixed(1) + "s" : fmtDur(x); }
+function fmtClock(ts) { const d = new Date(ts * 1000); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, "0")).join(":"); }
+function fmtSize(b) { if (b < 1024) return b + " B"; if (b < 1048576) return (b / 1024).toFixed(1) + " KB"; return (b / 1048576).toFixed(1) + " MB"; }
+function ago(ts) {
+  const d = Date.now() / 1000 - ts, hl = lang === "hl";
+  if (d < 60) return hl ? "abhi" : "just now";
+  const [n, u] = d < 3600 ? [Math.floor(d / 60), "m"] : d < 86400 ? [Math.floor(d / 3600), "h"] : [Math.floor(d / 86400), "d"];
+  return hl ? n + u + " pehle" : n + u + " ago";
+}
+function home() { return (R.data && R.data.home) || HOME; }
+/* show the home folder as ~ (shorter, and no user name on screen); Copy always gives the full path */
+function short(p) { const h = home(); return h && typeof p === "string" ? p.split(h + "/").join("~/") : (p || ""); }
+function nLines(n) { return n === 1 ? t("c_line") : t("c_lines", {n: (n || 0).toLocaleString()}); }
 
-function showReport(j){
-  if(!j.report || !j.report.steps){ return; }
-  const body = $("resbody"); body.innerHTML = "";
-  for(const s of j.report.steps){
-    const tr = document.createElement("tr");
-    const detail = (s.detail||"").slice(0,120);
-    tr.innerHTML = `<td>${s.name||""}</td>`+
-      `<td><span class="badge b-${s.status}">${s.status}</span></td>`+
-      `<td style="color:var(--dim)">${detail}</td>`;
-    body.appendChild(tr);
+/* ---------------- language ---------------- */
+function applyLang() {
+  document.documentElement.lang = lang === "hl" ? "hi-Latn" : "en";
+  $("lang-en").setAttribute("aria-pressed", String(lang === "en")); $("lang-hl").setAttribute("aria-pressed", String(lang === "hl"));
+  document.querySelectorAll("[data-t]").forEach(n => { n.textContent = t(n.dataset.t); });
+  const notice = $("notice"); notice.textContent = ""; notice.append(icon("alert")); const nt = el("div"); nt.innerHTML = t("notice"); notice.append(nt);
+  $("new-btn").textContent = ""; $("new-btn").append(icon("plus"), document.createTextNode(t("new_scan")));
+  document.querySelectorAll(".tabs button").forEach(b => { b.textContent = t("tab_" + b.dataset.f); });
+  for (const id of ["copy-folder", "copy-cmd", "copy-runs"]) { $(id).textContent = ""; $(id).append(icon("copy"), document.createTextNode(t("copy_path"))); }
+  checkDomain(); renderTools(); renderRuns(); renderPlanPreview(); renderWhere();
+  if (R.data) { renderRun(); rebuildConsole(); if (R.files) renderFiles(); }
+}
+function setLang(l) { lang = l; try { localStorage.setItem("bugbro_lang", l); } catch (e) {} applyLang(); }
+
+/* ---------------- sidebar ---------------- */
+async function loadTools() { try { const r = await api("/api/tools"); if (r.ok) { TOOLS = r.data; renderTools(); renderPlanPreview(); if (R.data) renderRun(); } } catch (e) {} }
+function renderTools() {
+  const have = (TOOLS.installed || []).length, total = have + (TOOLS.missing || []).length;
+  $("tools-n").textContent = total ? have + "/" + total : "–";
+  $("tools-bar").style.width = total ? (100 * have / total) + "%" : "0";
+  $("tools-miss").textContent = total ? (TOOLS.missing.length ? t("tools_missing", {m: TOOLS.missing.join(", ")}) : t("tools_all")) : "";
+}
+async function loadRuns() {
+  try {
+    const r = await api("/api/runs"); if (!r.ok) return null;
+    RUNS = r.data.runs || []; RUNS_DIR = r.data.runs_dir || ""; HOME = r.data.home || "";
+    renderRuns(); renderWhere(); return r.data;
   }
-  $("outdir").textContent = "Output saved in: " + (j.workdir||"");
-  $("results").style.display = "block";
+  catch (e) { return null; }
+}
+function renderWhere() {
+  const box = $("runs-dir"); box.textContent = "";
+  if (!RUNS_DIR) return;
+  const d = cleanDomain($("domain").value);
+  box.append(document.createTextNode(short(RUNS_DIR) + "/"), el("i", null, (DOMAIN_RE.test(d) ? d : "website") + "_<scan id>/"));
+  box.title = RUNS_DIR;
+}
+function runState(x) { return x.running ? "running" : x.stopped ? "stopped" : x.returncode === 0 ? "done" : "problem"; }
+function renderRuns() {
+  const box = $("runs"); box.textContent = "";
+  $("runs-empty").classList.toggle("hidden", RUNS.length > 0);
+  RUNS.forEach(x => {
+    const b = el("button", "run-row" + (x.id === R.id ? " active" : "")); b.type = "button";
+    b.append(el("span", "dot " + runState(x)));
+    const tx = el("div"); tx.style.minWidth = "0";
+    tx.append(el("div", "d", x.domain), el("div", "m", ago(x.started) + " · " + (x.mode || "") + (x.alive != null ? " · " + x.alive + " live" : "")));
+    b.append(tx); b.onclick = () => openRun(x.id); box.append(b);
+  });
+  $("brand-mark").classList.toggle("live", RUNS.some(x => x.running));
+}
+function toolChip(tool, state) {
+  const missing = !BUILTIN.has(tool) && (TOOLS.missing || []).includes(tool);
+  const cls = state === "run" ? " run" : state === "ok" ? " ok" : state === "fail" ? " fail" : missing ? " missing" : "";
+  const c = el("span", "chip" + cls, tool);
+  if (BUILTIN.has(tool)) c.title = t("builtin");
+  return c;
 }
 
-async function stopScan(){
-  if(!runId) return;
-  setStatus("err","Stopping…");
-  try{ await fetch("/stop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:runId})}); }catch(e){}
+/* ---------------- new scan ---------------- */
+function cleanDomain(v) { return (v || "").trim().toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[\/?#]/)[0].replace(/^.*@/, "").split(":")[0].replace(/\.$/, ""); }
+const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9_-]{1,63}\.)+[a-z]{2,63}$/;
+function checkDomain() {
+  const raw = $("domain").value, d = cleanDomain(raw), h = $("domain-hint");
+  if (!raw.trim()) { h.className = "hint"; h.textContent = t("site_hint"); return null; }
+  if (!DOMAIN_RE.test(d)) { h.className = "hint err"; h.textContent = t("site_bad"); return null; }
+  h.className = "hint ok"; h.textContent = t("site_ok", {d}); return d;
+}
+function renderPlanPreview() {
+  const ol = $("plan-preview"); ol.textContent = "";
+  const quick = document.querySelector('input[name="mode"]:checked').value === "quick";
+  STEPS.forEach((s, i) => {
+    const off = quick && QUICK_SKIPS.has(s.tag);
+    const li = el("li", off ? "off" : ""); li.append(el("span", "no", String(i + 1).padStart(2, "0")));
+    const body = el("div"); body.append(el("div", "t", stepName(s.tag, s.title)));
+    const chips = el("div", "chips");
+    (s.tools || []).forEach(tool => chips.append(toolChip(tool)));
+    if (off) chips.append(el("span", "chip note", t("deep_only")));
+    if (chips.childNodes.length) body.append(chips);
+    li.append(body); ol.append(li);
+  });
+}
+function formMsg(text, err) { const m = $("form-msg"); m.textContent = text || ""; m.className = "form-msg" + (err ? " err" : ""); }
+let starting = false;
+async function startScan() {
+  if (starting) return;
+  const d = checkDomain(); if (!d) { $("domain").focus(); return; }
+  if (!$("permission").checked) { formMsg(t("need_perm"), true); $("permission").focus(); return; }
+  starting = true; $("start").disabled = true; formMsg(t("starting"));
+  try {
+    const res = await api("/api/run", {domain: d, mode: document.querySelector('input[name="mode"]:checked').value, permission: true,
+      skip_crawler: !$("crawl").checked, exclude: $("exclude").value, scope: $("scope").value, rate: $("rate").value});
+    if (!res.ok) {
+      if (res.status === 409 && res.data.running) { formMsg(t("busy")); openRun(res.data.running); }
+      else formMsg(res.data.error || t("no_server"), true);
+      return;
+    }
+    formMsg(""); await loadRuns(); openRun(res.data.id);
+  } catch (e) { formMsg(t("no_server"), true); }
+  finally { starting = false; $("start").disabled = false; }
+}
+function showNew() {
+  stopPolling(); R.id = null; R.data = null;
+  $("view-run").classList.add("hidden"); $("view-new").classList.remove("hidden");
+  try { history.replaceState(null, "", location.pathname); } catch (e) {}
+  renderRuns(); $("domain").focus();
 }
 
-$("run").onclick = startScan;
-$("stop").onclick = stopScan;
-$("domain").addEventListener("keydown", e => { if(e.key==="Enter") startScan(); });
+/* ---------------- a scan ---------------- */
+function stopPolling() { if (R.timer) clearTimeout(R.timer); R.timer = null; }
+function schedule(ms) { stopPolling(); R.timer = setTimeout(poll, ms); }
+function openRun(id) {
+  stopPolling();
+  Object.assign(R, {id, data: null, ev: 0, hl: 0, events: [], cmds: {}, files: null, follow: true});
+  $("autoscroll").checked = true; $("stop").disabled = false;
+  $("view-new").classList.add("hidden"); $("view-run").classList.remove("hidden");
+  rebuildConsole();
+  $("rawlog").textContent = ""; $("results").classList.add("hidden"); $("r-files").textContent = "";
+  try { history.replaceState(null, "", "#run=" + id); } catch (e) {}
+  renderRuns(); poll();
+  window.scrollTo({top: 0});
+}
+async function poll() {
+  if (!R.id) return;
+  const id = R.id;
+  let res;
+  try { res = await api("/api/status?id=" + encodeURIComponent(id) + "&ev=" + R.ev + "&hl=" + R.hl); }
+  catch (e) { if (R.id === id) schedule(3000); return; }
+  if (R.id !== id) return;
+  if (!res.ok) { schedule(3000); return; }
+  const d = res.data, wasRunning = R.data ? R.data.running : null;
+  R.data = d;
+  const fresh = d.events || [];
+  if (fresh.length) { fresh.forEach(e => R.events.push(e)); R.ev = fresh[fresh.length - 1].n; appendConsole(fresh); }
+  if (d.human && d.human.length) { $("rawlog").textContent += d.human.join("\n") + "\n"; R.hl += d.human.length; }
+  renderRun();
+  const more = fresh.length && d.events_total > R.events.length;
+  if (d.running || more) { schedule(more ? 50 : 1500); return; }
+  stopPolling(); loadFiles();
+  if (wasRunning !== false) loadRuns();
+}
+function toolStates() {
+  const st = {};
+  R.events.forEach(e => {
+    if (!e.step) return;
+    const m = st[e.step] = st[e.step] || {};
+    if (e.k === "cmd_start") m[e.tool] = "run";
+    else if (e.k === "cmd_end") m[e.tool] = (e.rc === 0 && !e.timed_out) ? "ok" : (m[e.tool] === "ok" ? "ok" : "fail");
+    else if (e.k === "http") m[/^https?:\/\/crt\.sh[\/:]/.test(e.url || "") ? "crt.sh" : "bugbro"] = "ok";
+  });
+  return st;
+}
+function renderRun() {
+  const d = R.data; if (!d) return;
+  const st = runState(d);
+  $("r-domain").textContent = d.domain;
+  const s = $("r-status"); s.className = "status " + st; s.textContent = "";
+  s.append(el("span", "dot " + st), document.createTextNode(t("st_" + st)));
+  const meta = $("r-meta"); meta.textContent = "";
+  const m1 = el("span"); m1.append(icon("clock"), document.createTextNode(t("started", {t: new Date(d.started * 1000).toLocaleString()}))); meta.append(m1);
+  meta.append(el("span", null, d.running ? t("elapsed", {t: fmtDur(d.now - d.started)}) : t("took", {t: fmtDur((d.ended || d.now) - d.started)})));
+  meta.append(el("span", null, t(d.mode === "deep" ? "m_deep" : "m_quick")));
+  const o = d.options || {};
+  if (o.scope) { const m4 = el("span"); m4.append(icon("shield"), document.createTextNode("scope file")); meta.append(m4); }
+  if (o.rate) { const m5 = el("span"); m5.append(icon("gauge"), document.createTextNode(o.rate + " req/s")); meta.append(m5); }
+  meta.append(el("span", "mono", "#" + d.id));
+  $("r-folder").textContent = short(d.folder); $("r-folder").title = d.folder || "";
+  $("r-command").textContent = short(d.command); $("r-command").title = d.command || "";
+  $("copy-cmd").parentElement.classList.toggle("hidden", !d.command);
+  $("stop").classList.toggle("hidden", !d.running);
+  // segmented progress + pipeline
+  const byTag = {}; (d.stages || []).forEach(x => { byTag[x.tag] = x; });
+  const plan = d.plan || [];
+  $("r-mode").textContent = plan.length ? plan.length + " steps" : "";
+  let firstWaiting = null;
+  const segs = $("r-segs"); segs.textContent = "";
+  plan.forEach(p => {
+    const x = byTag[p.tag]; const i = el("i", x ? x.status : ""); i.title = stepName(p.tag, p.title) + (x ? " · " + t("s_" + x.status) : "");
+    segs.append(i); if (!x && !firstWaiting) firstWaiting = p;
+  });
+  const cur = (d.stages || []).find(x => x.status === "running");
+  const finished = (d.stages || []).filter(x => x.status !== "running").length;
+  $("r-now").textContent = d.running ? (cur ? t("now", {s: stepName(cur.tag, cur.title)}) : t("waiting_first")) : t("done_all");
+  $("r-next").textContent = d.running && cur && firstWaiting ? t("next", {s: stepName(firstWaiting.tag, firstWaiting.title)}) : "";
+  $("r-count").textContent = plan.length ? t("step_of", {a: Math.max(1, Math.min(plan.length, finished + (cur ? 1 : 0))), b: plan.length}) : "";
+  const tools = toolStates();
+  const ol = $("r-steps"); ol.textContent = "";
+  plan.forEach((p, idx) => {
+    const x = byTag[p.tag];
+    const status = x ? x.status : (d.running ? "waiting" : "STOPPED");
+    const isNext = d.running && firstWaiting && firstWaiting.tag === p.tag;
+    const li = el("li", "step " + status);
+    const si = el("span", "si");
+    const ic = {OK: "check", FAIL: "x", TIMEOUT: "x", PARTIAL: "minus", SKIP: "minus", STOPPED: "minus", running: "loader"}[status];
+    if (ic) si.append(icon(ic));
+    li.append(si);
+    const mid = el("div"); mid.style.minWidth = "0";
+    mid.append(el("div", "st", stepName(p.tag, p.title)), el("div", "tt", String(idx + 1).padStart(2, "0") + " · " + p.title));
+    if ((p.tools || []).length) {
+      const used = tools[p.tag] || {};
+      const chips = el("div", "chips");
+      p.tools.forEach(tool => chips.append(toolChip(tool, used[tool])));
+      mid.append(chips);
+    }
+    if (x && x.detail) mid.append(el("div", "dt", x.detail));
+    li.append(mid);
+    li.append(el("div", "tm" + (isNext ? " next" : ""), isNext ? t("s_next") : (x && x.seconds != null && x.status !== "running" ? fmtSecs(x.seconds) : t("s_" + status))));
+    ol.append(li);
+  });
+  // console footer
+  let c = 0, f = 0, h = 0;
+  R.events.forEach(e => { if (e.k === "cmd_start") c++; else if (e.k === "file") f++; else if (e.k === "http") h++; });
+  const hEnd = R.events.reduce((a, e) => a + (e.k === "step_end" ? (e.http || 0) : 0), 0);
+  $("term-stats").textContent = t("stats_line", {c, f, h: Math.max(h, hEnd)});
+  // results
+  if (!d.running) {
+    $("results").classList.remove("hidden");
+    $("r-result-msg").textContent = t(st === "stopped" ? "res_stopped" : st === "problem" ? "res_problem" : "res_ok");
+    const box = $("r-stats"); box.textContent = ""; const sum = d.summary || {};
+    METRICS.forEach(m => {
+      if (!(m.k in sum)) return; const n = Number(sum[m.k]) || 0;
+      const card = el("div", "stat" + (m.lead && n > 0 ? " lead" : ""));
+      card.append(el("div", "l", m[lang][0]), el("div", "v", n.toLocaleString()), el("div", "h", m[lang][1])); box.append(card);
+    });
+  }
+}
+
+/* ---------------- live console ---------------- */
+function line(kind, ts, nodes) {
+  const row = el("div", "ln k-" + kind); row.append(el("span", "ts", ts ? fmtClock(ts) : ""));
+  const tx = el("div", "tx"); tx.append(...nodes); row.append(tx); return row;
+}
+function sp(cls, text) { return el("span", cls, text); }
+function cmdNodes(cmd) {
+  const i = cmd.indexOf(" ");
+  return [sp("c-prompt", "$ "), sp("c-tool", i < 0 ? cmd : cmd.slice(0, i)), sp("c-arg", i < 0 ? "" : cmd.slice(i))];
+}
+function fileHref(rel, download) {
+  return "/api/file?id=" + encodeURIComponent(R.id) + "&path=" + encodeURIComponent(rel) + "&t=" + encodeURIComponent(TOKEN) + (download ? "&download=1" : "");
+}
+function fileLink(rel, abs) { const a = el("a", "c-file", rel); a.href = fileHref(rel); a.target = "_blank"; a.rel = "noopener"; a.title = abs; return a; }
+function planIndex(tag) { const p = (R.data && R.data.plan) || []; return p.findIndex(x => x.tag === tag) + 1; }
+
+function renderEvent(e) {
+  switch (e.k) {
+    case "run_start": {
+      const wrap = el("div");
+      wrap.append(line("info", e.ts, [sp("c-res", t("c_plan", {n: (e.steps || []).length, m: e.mode}))]));
+      wrap.append(line("info", null, [sp("c-res", t("c_folder", {p: ""})), sp("c-tool", short(e.workdir)), copyBtn(e.workdir)]));
+      if (e.scope) wrap.append(line("info", null, [sp("c-res", t("c_scope", {s: short(e.scope)}) + (e.scope_sha256 ? "  sha256 " + String(e.scope_sha256).slice(0, 12) : ""))]));
+      if (e.exclude && e.exclude.length) wrap.append(line("info", null, [sp("c-res", "deny: " + e.exclude.join(", "))]));
+      return wrap;
+    }
+    case "step_start": {
+      const idx = planIndex(e.tag);
+      const r = line("step", e.ts, [sp("num", idx ? String(idx).padStart(2, "0") + "  " : ""), document.createTextNode(stepName(e.tag, e.title)), sp("tag", "  " + e.tag)]);
+      r.classList.add("div"); return r;
+    }
+    case "cmd_start": {
+      const wrap = el("div", "k-cmd");
+      wrap.append(line("cmd", e.ts, cmdNodes(short(e.cmd || e.tool || ""))));
+      if (e.stdin_lines != null) {
+        const pv = (e.stdin_preview || []).join(", ");
+        wrap.append(line("cmd", null, [sp("c-res", "  ← " + t("c_stdin", {n: nLines(e.stdin_lines)}) + (pv ? "  " + pv + (e.stdin_lines > (e.stdin_preview || []).length ? ", …" : "") : ""))]));
+      }
+      const pending = line("cmd", null, [sp("c-res", "  …")]); wrap.append(pending);
+      R.cmds[e.n] = {wrap, pending};
+      return wrap;
+    }
+    case "cmd_end": {
+      const ok = e.rc === 0 && !e.timed_out;
+      const nodes = [line("cmd", e.ts, [sp("c-res", "  → "), sp(ok ? "c-ok" : e.timed_out ? "c-warn" : "c-bad", e.timed_out ? t("c_timeout") : t("c_exit", {n: e.rc})),
+        sp("c-res", "  ·  " + fmtSecs(e.secs) + "  ·  " + nLines(e.lines))])];
+      const pv = e.preview || [];
+      if (pv.length) {
+        const box = el("div", "pv"); box.textContent = pv.join("\n") + (e.lines > pv.length ? "\n… +" + (e.lines - pv.length).toLocaleString() : "");
+        nodes.push(line("cmd", null, [box]));
+      }
+      if (!ok && (e.err || []).length) { const eb = el("div", "pv err"); eb.textContent = e.err.join("\n"); nodes.push(line("cmd", null, [eb])); }
+      const c = R.cmds[e.id];
+      if (c && c.pending.isConnected !== undefined) { c.pending.replaceWith(...nodes); delete R.cmds[e.id]; return null; }
+      const w = el("div", "k-cmd"); w.append(...nodes); return w;
+    }
+    case "file": {
+      return line("file", e.ts, [sp("c-arrow", "  ↳ "), sp("c-res", (e.op === "append" ? t("c_appended") : t("c_saved")) + "  "), fileLink(e.rel, e.path),
+        sp("c-res", "  ·  " + nLines(e.lines)), copyBtn(e.path), document.createElement("br"), sp("c-path", "    " + short(e.path))]);
+    }
+    case "http": {
+      const code = e.status ? String(e.status) : "";
+      return line("http", e.ts, [sp("c-http", "  " + (e.method || "GET") + " "), sp("c-http", e.url + "  "),
+        sp("c-code" + (code ? code[0] : "0"), code || ("✕ " + (e.err || "error"))), sp("c-http", "  " + (e.ms || 0) + "ms" + (e.bytes ? "  " + fmtSize(e.bytes) : ""))]);
+    }
+    case "blocked": {
+      return line("blocked", e.ts, [sp("c-warn", "  ⊘ " + t("c_blocked", {n: e.count})), sp("c-res", (e.examples || []).length ? "  " + e.examples.slice(0, 3).join(", ") : "")]);
+    }
+    case "step_end": {
+      const ok = e.status === "OK", bad = e.status === "FAIL" || e.status === "TIMEOUT";
+      const nodes = [sp("c-res", "  ■ "), sp(ok ? "c-ok" : bad ? "c-bad" : "c-warn", t("s_" + e.status)), sp("c-res", "  ·  " + fmtSecs(e.secs) + (e.detail ? "  ·  " + e.detail : ""))];
+      if (e.http > 100) nodes.push(sp("c-res", "  ·  " + t("c_http_more", {n: e.http - 100})));
+      return line("end", e.ts, nodes);
+    }
+    case "run_end": {
+      const wrap = el("div"); wrap.append(el("div", "ln div k-info"));
+      wrap.firstChild.append(el("span", "ts", fmtClock(e.ts)), el("div", "tx", t("c_finished", {n: e.rc})));
+      if (e.report) wrap.append(line("info", null, [sp("c-res", t("c_report", {p: ""})), sp("c-tool", short(e.report)), copyBtn(e.report)]));
+      return wrap;
+    }
+    default: return null;
+  }
+}
+function appendConsole(events) {
+  const term = $("term"), em = $("term-empty"); if (em) em.remove();
+  const stick = $("autoscroll").checked && R.follow;
+  const frag = document.createDocumentFragment();
+  events.forEach(e => { const n = renderEvent(e); if (n) frag.append(n); });
+  term.append(frag);
+  while (term.childElementCount > 8000) term.firstElementChild.remove();
+  if (stick) term.scrollTop = term.scrollHeight;
+}
+function rebuildConsole() {
+  const term = $("term"); term.textContent = ""; R.cmds = {};
+  if (!R.events.length) { const em = el("div", "term-empty", t("waiting_first")); em.id = "term-empty"; term.append(em); return; }
+  appendConsole(R.events);
+}
+
+/* ---------------- files ---------------- */
+async function loadFiles() {
+  try { const r = await api("/api/files?id=" + encodeURIComponent(R.id)); if (!r.ok) return; R.files = r.data; renderFiles(); } catch (e) {}
+}
+function renderFiles() {
+  const body = $("r-files"); body.textContent = "";
+  const rank = f => (KEY_FILES[f.path] && f.size ? 0 : f.size ? 1 : 2);
+  const files = (R.files.files || []).slice().sort((a, b) => rank(a) - rank(b) || a.path.localeCompare(b.path));
+  files.forEach(f => {
+    const tr = el("tr", f.size ? "" : "empty");
+    const td1 = el("td"); const nice = KEY_FILES[f.path];
+    const fp = el("div", "fp", short(f.abs)); fp.title = f.abs;
+    td1.append(el("div", "fn", nice ? nice[lang] + "  ·  " + f.path : f.path), fp);
+    tr.append(td1);
+    tr.append(el("td", "num hide-sm", f.lines != null ? Number(f.lines).toLocaleString() : "–"), el("td", "num hide-sm", fmtSize(f.size)));
+    const td4 = el("td"); const act = el("div", "act");
+    const o = el("a"); o.href = fileHref(f.path); o.target = "_blank"; o.rel = "noopener"; o.append(icon("open"), document.createTextNode(t("open")));
+    const dl = el("a"); dl.href = fileHref(f.path, true); dl.append(icon("download"), document.createTextNode(t("download")));
+    const cp = el("button"); cp.type = "button"; cp.append(icon("copy")); cp.title = t("copy_path"); cp.setAttribute("aria-label", t("copy_path")); cp.onclick = () => copyText(f.abs);
+    act.append(o, dl, cp); td4.append(act); tr.append(td4); body.append(tr);
+  });
+}
+
+/* ---------------- wiring ---------------- */
+$("lang-en").onclick = () => setLang("en");
+$("lang-hl").onclick = () => setLang("hl");
+$("new-btn").onclick = showNew;
+$("domain").addEventListener("input", () => { checkDomain(); renderWhere(); });
+$("domain").addEventListener("keydown", e => { if (e.key === "Enter") startScan(); });
+document.querySelectorAll('input[name="mode"]').forEach(r => r.addEventListener("change", renderPlanPreview));
+$("start").onclick = startScan;
+$("stop").onclick = async () => {
+  if (!R.id) return;
+  $("stop").disabled = true; $("stop").lastChild.textContent = t("stopping");
+  try { await api("/api/stop", {id: R.id}); } catch (e) {}
+  schedule(400);
+  setTimeout(() => { $("stop").disabled = false; $("stop").lastChild.textContent = t("stop"); }, 4000);
+};
+$("copy-folder").onclick = () => { if (R.data) copyText(R.data.folder); };
+$("copy-cmd").onclick = () => { if (R.data) copyText(R.data.command); };
+$("copy-runs").onclick = () => { if (RUNS_DIR) copyText(RUNS_DIR); };
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tabs button").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+  $("term").dataset.filter = b.dataset.f;
+});
+$("term").addEventListener("scroll", () => { const term = $("term"); R.follow = term.scrollTop + term.clientHeight >= term.scrollHeight - 40; });
+$("autoscroll").addEventListener("change", () => { if ($("autoscroll").checked) { R.follow = true; $("term").scrollTop = $("term").scrollHeight; } });
+
+(async function init() {
+  try { const s = await api("/api/steps"); if (s.ok) STEPS = s.data.steps || []; } catch (e) {}
+  applyLang(); loadTools();
+  const r = await loadRuns();
+  const m = /^#run=([a-f0-9]{12})$/.exec(location.hash);
+  if (m) openRun(m[1]);
+  else if (r && r.running) openRun(r.running);
+  setInterval(() => { if (!R.data || !R.data.running) loadRuns(); }, 15000);
+})();
 </script>
 </body>
 </html>

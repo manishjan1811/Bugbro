@@ -325,6 +325,28 @@ class BugbroIntegration(unittest.TestCase):
             self.assertEqual(keep, ["www.example.com"])
             bugbro.set_pin_guard(None)
 
+    def test_scope_listed_hosts_seed_subdomain_list(self):
+        import tempfile
+        import bugbro
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "scope.txt"
+            sp.write_text("+ shop.example.com\n+ api.example.com\n+ other.org\n")
+            args = bugbro.build_parser().parse_args(["example.com", "--scope-file", str(sp), "--yes"])
+            (Path(td) / "work").mkdir()
+            ctx = bugbro.Ctx(args, "example.com", Path(td) / "work")
+            orig_have = bugbro.have
+            bugbro.have = lambda tool: False  # no external tools: only the scope can seed names
+            orig_fetch = bugbro.http_fetch
+            bugbro.http_fetch = lambda *a, **k: bugbro.Fetch(0, {}, b"", error="offline test")
+            try:
+                r = bugbro.step_subdomains(ctx)
+            finally:
+                bugbro.have, bugbro.http_fetch = orig_have, orig_fetch
+                bugbro.set_pin_guard(None)
+            cleaned = (Path(td) / "work" / "subdomains" / "cleaned_subdomains.txt").read_text().split()
+            self.assertEqual(sorted(cleaned), ["api.example.com", "shop.example.com"])
+            self.assertIn("scope-file:+2", r.detail)
+
     def test_classic_mode_unchanged(self):
         import tempfile
         import bugbro
