@@ -1,217 +1,403 @@
-# 🐞 Bugbro (Hinglish guide)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-hinglish-dark.svg">
+  <img alt="Bugbro: website ki common security problems dhundho, sirf jinki permission hai" src="assets/banner-hinglish-light.svg" width="100%">
+</picture>
 
-**Bugbro ek website me common security problems dhundhta hai.**
-Tum website ka naam likho aur **Start** dabao. Bugbro saara lamba kaam step-by-step khud karta hai
-aur sab kuch tumhare computer pe save karta hai. Expert hona zaroori nahi hai.
+<p align="center">
+  <img alt="Python 3.9 ya naya" src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white">
+  <img alt="pip se kuch install nahi karna" src="https://img.shields.io/badge/pip%20install-not%20needed-2f9e66">
+  <img alt="macOS aur Linux pe chalta hai" src="https://img.shields.io/badge/macOS%20%7C%20Linux-works-555555?logo=apple&logoColor=white">
+  <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-1f6feb">
+</p>
 
-[English](README.md) · **Hinglish**
+<p align="center">
+  <a href="README.md">Read in English</a> &nbsp;·&nbsp; <b>Hinglish</b>
+</p>
 
-![Browser me Bugbro ka page](screenshots/web-ui.png)
+<p align="center">
+  <a href="#-bugbro-kya-hai">Kya hai</a> &nbsp;·&nbsp;
+  <a href="#-5-steps-me-shuru-karo">Shuru karo</a> &nbsp;·&nbsp;
+  <a href="#-pehla-scan-chalao">Pehla scan</a> &nbsp;·&nbsp;
+  <a href="#-results-samjho">Results</a> &nbsp;·&nbsp;
+  <a href="#-problems-aur-unka-hal">Problems</a> &nbsp;·&nbsp;
+  <a href="#-experts-ke-liye">Experts ke liye</a>
+</p>
 
-> ⚠️ **Sirf wahi website scan karo jo tumhari hai, ya jise test karne ki likhit (written) permission hai.**
+> [!CAUTION]
+> **Sirf wahi website scan karo jo tumhari hai, ya jise test karne ki likhit (written) permission hai.**
 > Jaise koi bug bounty program jisme website "in scope" likhi ho.
-> Bina permission dusron ki website scan karna zyada-tar deshon me illegal hai.
+> Bina permission dusron ki website scan karna zyada-tar deshon me kanoon ke khilaaf hai.
+
+<br>
+
+## 👋 Bugbro kya hai?
+
+Bugbro ek **free tool** hai jo website me **common security problems** dhundhta hai.
+
+1. Tum website ka naam likhte ho.
+2. Bugbro 14 checks ek-ek karke chalata hai.
+3. Jo bhi milta hai, wo **tumhare** computer pe save hota hai.
+
+Coding aani zaroori nahi hai. Bas Terminal me kuch lines copy-paste karni hain, phir ek simple web page use karna hai.
+
+```mermaid
+flowchart LR
+    A["⌨️<br/>Tum website likhte ho<br/><b>example.com</b>"] --> B["⚙️<br/>Bugbro 14 checks<br/>ek-ek karke chalata hai"]
+    B --> C["📁<br/>Results tumhare<br/>computer pe save"]
+    classDef step fill:#e9f8ef,stroke:#2f9e66,stroke-width:1.5px,color:#0b1f14
+    class A,B,C step
+```
+
+### Bugbro kya-kya check karta hai
+
+| | Check | Simple shabdon me |
+|:-:|---|---|
+| 🔎 | **Sub-websites** | Tumhari website ke neeche ki dusri websites, jaise `shop.example.com` |
+| 🟢 | **Online check** | Unme se kaunsi abhi chal rahi hain |
+| 🚪 | **Khule ports** | Server ke khule "darwaze" |
+| 🔗 | **Links aur inputs** | Wo jagah jahan website tumse input leti hai, jaise `?id=5` |
+| 🔑 | **Leak hui keys** | JavaScript files me galti se chhoot gaye passwords ya keys |
+| 🧪 | **Safe tests** | Common galtiyan, jaise kharab CORS settings aur open redirects |
+| 🛡️ | **Scope guard** | Bugbro target ke bahar ki website ko **kabhi nahi** chhuta |
+
+### Sab kuch dikhta hai
+
+Bugbro apna kaam chhupata nahi. Scan ke dauraan page pe **har command** dikhti hai, har command ka result, agla kya chalega, aur har saved file ka **poora path**.
+
+<br>
 
 ---
 
-## Bugbro kya karta hai
+<br>
 
-- 🔎 **Sub-websites dhundhta hai** (inhe *subdomains* kehte hain), jaise `shop.example.com` ya `mail.example.com`
-- 🟢 **Check karta hai kaunsi online hain**
-- 🔗 **Links collect karta hai** aur wo jagah jahan website input leti hai
-- 🔑 **JavaScript files me leak hui keys aur passwords dhundhta hai**
-- 🧪 **Safe tests chalata hai** common problems ke liye (CORS, open redirect, aur bhi)
-- 🧱 **Target ke bahar ki website ko kabhi nahi chhuta.** Jo bahar hai wo skip hota hai aur likh liya jata hai
+## ✅ Shuru karne se pehle
 
-Bugbro ko teen tarike se use kar sakte ho:
+| | Kya chahiye | Kaise check karein |
+|:-:|---|---|
+| 💻 | **Mac** ya **Linux** computer | Windows pe pehle [WSL (Ubuntu)](https://learn.microsoft.com/windows/wsl/install) install karo, aur Bugbro uske andar chalao |
+| 🐍 | **Python 3.9** ya naya | Neeche Step 2 me bataya hai |
+| 📝 | Website test karne ki **permission** | Website tumhari hai, ya bug bounty program allow karta hai |
+| ⏱️ | Lagbhag **10 minute** | Sirf pehli baar setup ke liye |
 
-| Tarika | Kiske liye |
-|---|---|
-| 🌐 **Web page** (sabse aasan) | Beginners. Button dabao, har command live dekho, results simple shabdon me padho. English aur Hinglish. |
-| 🖥️ **Command line** | Jinhe terminal pasand hai |
-| 🤖 **AI assistant ke saath** | Claude Code ya Cursor se safe tarike se recon karwao ([neeche dekho](#ai-ke-saath-bugbro-bugbro-agent)) |
+<br>
 
 ---
 
-## Yahan se shuru karo (step by step)
+<br>
 
-### Step 1: Check karo ki Python hai ya nahi
+## 🚀 5 steps me shuru karo
 
-**Terminal** app kholo (Mac pe: `Cmd + Space` dabao, *Terminal* likho, Enter dabao). Phir ye likho:
+### Step 1 · Terminal kholo
+
+Terminal ek app hai jisme commands likhte hain.
+
+- **Mac:** <kbd>Cmd</kbd> + <kbd>Space</kbd> dabao, **Terminal** likho, phir <kbd>Enter</kbd> dabao
+- **Linux:** <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>T</kbd> dabao
+
+> [!TIP]
+> **Command kaise chalayein:** command copy karo, Terminal me paste karo, phir <kbd>Enter</kbd> dabao.
+> GitHub pe har grey command box ke right side me copy button hota hai.
+
+### Step 2 · Check karo ki Python hai
 
 ```bash
 python3 --version
 ```
 
-Agar **Python 3.9** ya usse naya number dikhe, to tum ready ho. Error aaye to
-[python.org/downloads](https://www.python.org/downloads/) se Python install karo aur dobara try karo.
+| Tumhe dikhe | Matlab |
+|---|---|
+| ✅ `Python 3.9` ya usse bada number, jaise `Python 3.12.4` | Tum ready ho. Step 3 pe jao |
+| ❌ `command not found` ya purana number | [python.org/downloads](https://www.python.org/downloads/) se Python install karo. Phir Terminal band karke dobara kholo, aur ye step dobara karo |
 
-> 💡 Bugbro **macOS** aur **Linux** pe chalta hai. **Windows** pe pehle
-> [WSL (Ubuntu)](https://learn.microsoft.com/windows/wsl/install) install karo aur Bugbro uske andar chalao.
+### Step 3 · Bugbro download karo
 
-### Step 2: Bugbro download karo
+**Koi ek** tareeka chuno.
 
-**Aasan tarika:** isi GitHub page pe hare (green) **Code** button pe click karo, phir **Download ZIP**.
-ZIP ko aisi jagah unzip karo jahan aasani se mil jaye, jaise Desktop.
+**Tareeka A · ZIP download karo (sabse aasan, git nahi chahiye)**
 
-**Ya agar git use karte ho:**
+1. Is page ke upar hare (green) **`<> Code`** button pe click karo.
+2. **Download ZIP** pe click karo.
+3. ZIP file kholo. Ek folder milega **`Bugbro-main`**. Use Desktop pe rakh do.
+
+**Tareeka B · git se**
 
 ```bash
-git clone https://github.com/manishjan1811/Bugbro.git bugbro
+git clone https://github.com/manishjan1811/Bugbro.git
 ```
 
-### Step 3: Scanning tools install karo (sirf ek baar)
+### Step 4 · Bugbro folder ke andar jao
 
-Bugbro jaane-maane free tools use karta hai (jaise *subfinder*, *httpx* aur *nuclei*). Hamara saathi project
-**[Vaptools](https://github.com/manishjan1811/Vaptools)** ek hi command se sab install kar deta hai:
+- **Agar Tareeka A (ZIP) use kiya:** `cd` likho aur ek space do. Phir Desktop se **`Bugbro-main`** folder ko Terminal window me drag karke chhod do. <kbd>Enter</kbd> dabao.
+- **Agar Tareeka B (git) use kiya:**
 
-```bash
-git clone https://github.com/manishjan1811/Vaptools.git vaptools
-cd vaptools
-python3 vaptools.py
-```
+  ```bash
+  cd Bugbro
+  ```
 
-> Ye step abhi skip bhi kar sakte ho. Bugbro phir bhi chalega, bas jo tool nahi hai use skip karega.
-> Bugbro page pe neeche-left dikhta hai kitne tools ready hain (jaise **Tools ready 18/24**) aur kaunse missing hain.
+> [!TIP]
+> Folder ko Terminal me drag karne se Terminal us folder ka poora path khud likh deta hai.
 
-### Step 4: Bugbro page kholo
-
-Terminal me Bugbro folder me jao aur ise start karo:
+### Step 5 · Bugbro start karo
 
 ```bash
-cd bugbro
 python3 serve.py
 ```
 
-`Bugbro is ready` dikhega. Ab apne browser (Chrome, Firefox, Safari ya Edge) me **http://127.0.0.1:8777** kholo.
+✅ Tumhe **`Bugbro is ready.`** dikhna chahiye.
 
-> Jab tak Bugbro use kar rahe ho, Terminal window khuli rakho. Band karne ke liye us window me `Ctrl + C` dabao.
+Ab ye address apne browser (Chrome, Firefox, Safari ya Edge) me kholo:
+
+<p align="center"><b><a href="http://127.0.0.1:8777">http://127.0.0.1:8777</a></b></p>
+
+> [!IMPORTANT]
+> Jab tak Bugbro use kar rahe ho, **ye Terminal window khuli rakho**. Band karoge to page kaam karna band kar dega.
+> Bugbro band karne ke liye Terminal window pe click karo aur <kbd>Ctrl</kbd> + <kbd>C</kbd> dabao.
 > Ye page **sirf tumhare computer pe** khulta hai. Network pe koi aur ise nahi khol sakta.
 
-### Step 5: Pehla scan chalao
+### Extra step · Scanning tools install karo (sirf ek baar)
 
-1. Website ka naam likho, jaise `example.com`. Poora link bhi paste kar sakte ho; Bugbro khud saaf kar lega.
-2. **Quick** chuno (shuru karne ke liye best) ya **Deep** (zyada checks, zyada time).
-3. **"I own this website, or I have written permission to test it"** pe tick karo.
-4. **Start scan** dabao.
+Bugbro jaane-maane free tools use karta hai, jaise *subfinder*, *httpx* aur *nuclei*. Hamara dusra project **[Vaptools](https://github.com/manishjan1811/Vaptools)** ye sab tumhare liye install kar deta hai. Ek **nayi** Terminal window kholo aur chalao:
 
-Scan ke dauraan page pe sab kuch live dikhta hai:
+```bash
+git clone https://github.com/manishjan1811/Vaptools.git
+cd Vaptools
+python3 vaptools.py
+```
 
-- **Pipeline:** har step order me, uske tools, abhi kya chal raha hai aur agla kya chalega
-- **Live console:** har tool ki exact command (bilkul terminal jaisi), exit code, kitna time laga,
-  kitni lines aayi, aur pehle kuch results
-- **Saved files:** Bugbro jo bhi file likhta hai, uska poora path. Click karke kholo ya path copy karo
-- **Results folder:** wo folder jahan ye scan save ho raha hai, poore path ke saath aur **Copy** button
+Khatam hone ke baad saari Terminal windows band karo. Phir nayi window kholo aur Bugbro dobara start karo (Step 4 aur 5).
 
-Kabhi bhi **Stop** daba sakte ho. Ab tak jo mila wo save rehta hai.
+> [!NOTE]
+> Ye step skip bhi kar sakte ho. Bugbro phir bhi chalega, bas jo tool missing hai use skip kar dega.
+> Page pe dikhta hai kitne tools ready hain, jaise **Tools ready 18/24**, aur kaunse missing hain.
+
+<br>
+
+---
+
+<br>
+
+## 🎯 Pehla scan chalao
+
+![Bugbro page: website likho, Quick ya Deep chuno, box tick karo, start karo](screenshots/web-ui.png)
+
+1. **Website:** website ka naam likho, jaise `example.com`. Poora link bhi paste kar sakte ho. Bugbro khud saaf kar lega.
+2. **Scan depth:** pehle scan ke liye **Quick** chuno.
+3. **Permission:** *"I own this website, or I have written permission to test it"* pe tick karo.
+4. **Start scan** pe click karo.
+
+Right side me **What will run** har step aur uske tools dikhata hai. Kata hua (crossed-out) tool install nahi hai, isliye Bugbro use skip karega. Form ke neeche **Where results are saved** batata hai ki results kis folder me jayenge.
+
+> [!TIP]
+> Page pe neeche-left **Hinglish** pe click karo. Poora page Hinglish me ho jayega.
+
+### Quick ya Deep?
+
+| | ⚡ Quick | 🔬 Deep |
+|---|---|---|
+| **Time** | Lagbhag 5 se 20 minute | 1 ghanta ya zyada |
+| **Steps** | 14 me se 11 steps | Saare 14 steps |
+| **Extra scanners** | Nahi | Haan: nuclei, dalfox, sqlmap, SecretFinder |
+| **Kiske liye** | Pehla scan, chhoti websites | Poora test, jab time ho |
+
+### Scan chalte waqt
 
 ![Chalta hua scan: left me pipeline, right me live console](screenshots/scan-progress.png)
 
-> 🇮🇳 Page pe neeche-left **Hinglish** pe click karo, poora page Hinglish me ho jayega.
+| Page ka hissa | Kya dikhata hai |
+|---|---|
+| 📁 **Results folder** | Wo folder jahan ye scan save ho raha hai, poore path ke saath. **Copy** se copy karo |
+| ⌨️ **Command Bugbro is running** | Wo exact command jisse ye scan shuru hua |
+| 🟩 **Hari bar** | 14 me se kitne steps ho gaye. Neeche likha hai **abhi** kya chal raha hai aur **agla** kya chalega |
+| 📋 **Pipeline** (left) | Har step order me, uske tools ke saath. ✔️ ho gaya, 🔄 chal raha, **Agla**, ya skip |
+| 🖥️ **Live console** (right) | Bilkul terminal jaisa: har tool ki exact command, exit code, kitna time laga, pehle kuch results, aur har saved file (poore path ke saath) |
+| ⏹️ **Stop / Roko** (upar right) | Scan rok deta hai. Ab tak jo mila wo save rehta hai |
+
+> [!TIP]
+> - Console ke upar wale buttons se sirf **Commands**, sirf **Files**, ya sirf **Requests** dekh sakte ho.
+> - **Exit code** `0` ka matlab command theek se chali.
+
+<br>
 
 ---
 
-## Results kaise samjhein
+<br>
 
-Scan khatam hone pe kuch numbers dikhte hain. Unka matlab:
+## 📊 Results samjho
 
-| Tumhe dikhega | Matlab | Kya karna hai |
-|---|---|---|
-| **Sub-websites mili** | Tumhari website ke neeche mile naam | Bas jaankari |
-| **Online** | Jo sub-websites ne jawab diya | Inhi ko test karna worth hai |
-| **Input wale links** | Jahan website input leti hai (jaise `?id=5`) | Haath se test karne ki achhi jagah |
-| **Known issues** | *nuclei* templates ke matches | 🟠 File kholo aur har ek check karo |
-| **Risky CORS** | Dusri websites private data padh sakti hain | 🟠 Haath se check karo |
-| **Possible takeovers** | Sub-websites jo koi aur claim kar sakta hai | 🟠 Haath se check karo |
-| **Scope ke bahar roka** | Jo cheezein Bugbro ne chhune se mana kiya | Kuch nahi. Ye Bugbro tumhe safe rakh raha hai |
+Scan khatam hone pe kuch numbers aur saved files ki list dikhti hai.
 
-**Amber (narangi) numbers leads hain, proof nahi.** File kholo (**Kholo** pe click karo), har item khud check karo,
-aur sirf wahi report karo jo confirm ho. Numbers ke neeche **Saved files** me har file uske poore path ke saath
-list hoti hai (sab kuch `runs/` folder ke andar hota hai).
+![Results: upar numbers, neeche saved files poore path ke saath](screenshots/scan-results.png)
 
-![Results simple shabdon me, files ke saath](screenshots/scan-results.png)
+### Rangon ka matlab
+
+| Rang | Matlab | Kya karna hai |
+|:-:|---|---|
+| ⚪ **Safed** | Jaankari | Kuch nahi. Bas padh lo |
+| 🟠 **Narangi (amber)** | Ek **lead**: check karne layak cheez | File kholo aur har item haath se check karo |
+| 🛡️ **Scope ke bahar roka** | Jo cheezein Bugbro ne chhune se mana kiya | Kuch nahi. Ye Bugbro tumhe safe rakh raha hai |
+
+### Har number ka matlab
+
+| | Page pe number | Simple shabdon me |
+|:-:|---|---|
+| ⚪ | **Sub-websites mili** | Tumhari website ke neeche mile naam |
+| ⚪ | **Online** | Jin sub-websites ne jawab diya. Inhi ko test karna hai |
+| ⚪ | **Input wale links** | Jo links input lete hain, jaise `?id=5`. Haath se test karne ki achhi jagah |
+| 🟠 | **Known issues** | *nuclei* templates ke matches (Deep scan) |
+| 🟠 | **Risky CORS** | Dusri websites shayad private data padh sakti hain |
+| 🟠 | **Possible takeovers** | Sub-websites jo shayad koi aur claim kar sakta hai |
+| 🟠 | **Path traversal** | Website shayad wo files dikha rahi hai jo private honi chahiye |
+| 🟠 | **Cache gadbad** | Website ka cache shayad galat content save karne me phansaya ja sakta hai |
+| 🟠 | **Login tokens dikhe** | Responses me mile login tokens (JWT) |
+| 🛡️ | **Scope ke bahar roka** | Kitni cheezein Bugbro ne chhune se mana kiya |
+
+🟠 wale numbers page pe tabhi narangi (amber) hote hain jab wo 0 se zyada hon.
+
+> [!WARNING]
+> **Narangi (amber) numbers leads hain, proof nahi.** Bugbro galat bhi ho sakta hai.
+> Har item khud check karo, aur sirf wahi report karo jo confirm ho.
+
+### Meri files kahan hain?
+
+Har scan ka **`runs/`** ke andar apna folder banta hai. Page pe har file ke saath **Kholo**, **Download** aur **Copy path** buttons hote hain.
+
+```text
+Bugbro/
+└── runs/
+    └── example.com_a1b2c3d4e5f6/          ← har scan ka apna folder
+        ├── subdomains/
+        │   ├── cleaned_subdomains.txt     ← saari mili sub-websites
+        │   └── subdomains_alive.txt       ← jo online hain
+        ├── port_scanning/naabu.txt         ← khule ports
+        ├── parameter_files/all_parameters.txt  ← input wale links
+        ├── cors_findings.txt              ← CORS checks
+        ├── nuclei_findings.txt            ← known issues (Deep)
+        ├── secret.txt                     ← JavaScript me possible keys (Deep)
+        ├── out_of_scope_skipped.txt       ← jo Bugbro ne chhune se mana kiya
+        ├── summary.json                   ← page pe dikhne wale numbers
+        └── report.json                    ← poori report
+```
+
+<br>
 
 ---
 
-## Common problems
+<br>
+
+## 🆘 Problems aur unka hal
+
+Problem pe click karo, hal dikhega.
 
 <details>
-<summary><b>"command not found: python3"</b></summary>
+<summary>❌ <b>"command not found: python3"</b></summary>
+<br>
 
-Python install nahi hai, ya uska naam alag hai. [python.org/downloads](https://www.python.org/downloads/) se
-install karo. Kuch Linux systems pe `python3` ki jagah `python` try karo.
+Python install nahi hai. [python.org/downloads](https://www.python.org/downloads/) se install karo.
+Phir Terminal band karke dobara kholo. Kuch Linux computers pe `python3` ki jagah `python` try karo.
+
 </details>
 
 <details>
-<summary><b>Page pe "Tools ready 3/24" (ya koi kam number) dikh raha hai</b></summary>
+<summary>❌ <b><code>python3 serve.py</code> chalane pe "No such file or directory"</b></summary>
+<br>
 
-Zyada-tar scanning tools abhi install nahi hain. [Step 3](#step-3-scanning-tools-install-karo-sirf-ek-baar) karo.
-Bugbro phir bhi chalega, bas kam cheezein milengi. **Tools ready** box (neeche-left) me missing tools ke naam
-likhe hote hain, aur right side ke plan me wo kate hue dikhte hain.
+Terminal Bugbro folder ke andar nahi hai. [Step 4](#step-4--bugbro-folder-ke-andar-jao) dobara karo, phir try karo.
+
 </details>
 
 <details>
-<summary><b>serve.py start karte waqt "Address already in use"</b></summary>
+<summary>❌ <b>"Address already in use"</b></summary>
+<br>
 
-Port 8777 koi aur program use kar raha hai. Dusra port use karo:
+Port 8777 koi aur program use kar raha hai. Bugbro ko dusre port pe start karo:
 
 ```bash
 BUGBRO_UI_PORT=9000 python3 serve.py
 ```
 
 Phir http://127.0.0.1:9000 kholo
+
 </details>
 
 <details>
-<summary><b>Scan bahut time le raha hai</b></summary>
+<summary>❌ <b>Page pe "Bugbro se connect nahi ho pa raha", ya page khulta hi nahi</b></summary>
+<br>
 
-Badi websites pe Deep scan me ghante lag sakte hain. Pehle **Quick** try karo. **Stop** daba sakte ho; ab tak ke results
-save rehte hain. Live console me dikhta hai abhi kaunsi command chal rahi hai, to pata chalta hai kaam chal raha hai.
+Bugbro wali Terminal window band ho gayi. [Step 4](#step-4--bugbro-folder-ke-andar-jao) aur [Step 5](#step-5--bugbro-start-karo) dobara karo, phir page reload karo.
+
 </details>
 
 <details>
-<summary><b>"Can't reach Bugbro" / "Bugbro se connect nahi ho pa raha"</b></summary>
+<summary>⚠️ <b>"Tools ready 3/24" (ya koi kam number)</b></summary>
+<br>
 
-`serve.py` wali Terminal window band ho gayi. Step 4 se dobara start karo aur page reload karo.
+Zyada-tar scanning tools abhi install nahi hain. [Extra step](#extra-step--scanning-tools-install-karo-sirf-ek-baar) karo.
+Bugbro phir bhi chalega, par kam cheezein milengi. **Tools ready** box (neeche-left) me missing tools ke naam hote hain.
+
 </details>
 
 <details>
-<summary><b>Kisi step pe "Skip" ya "Time limit" likha hai</b></summary>
+<summary>⚠️ <b>Kisi step pe "Skip" ya "Time limit" likha hai</b></summary>
+<br>
 
-*Skip* ka matlab aksar tool install nahi hai, ya us step ki zaroorat nahi (jaise Quick mode me).
-*Time limit* ka matlab step apni time limit tak pahunch gaya; jo mila wo phir bhi save hai.
+- **Skip** ka matlab aksar tool install nahi hai, ya us step ki zaroorat nahi (jaise kuch steps sirf Deep scan me chalte hain).
+- **Time limit** ka matlab step bahut der tak chala, isliye Bugbro aage badh gaya. Jo mila wo phir bhi save hai.
+
 </details>
+
+<details>
+<summary>🐢 <b>Scan bahut slow hai</b></summary>
+<br>
+
+Badi website pe Deep scan me ghante lag sakte hain. Pehle **Quick** try karo.
+**Live console** dekho: usme dikhta hai abhi kaunsi command chal rahi hai, to pata chalta hai Bugbro kaam kar raha hai.
+**Roko** kabhi bhi daba sakte ho. Ab tak ke results save rehte hain.
+
+</details>
+
+<br>
 
 ---
 
-## Command line (advanced users ke liye)
+<br>
+
+## 🧑‍💻 Experts ke liye
+
+<details>
+<summary><b>Command line se chalao</b></summary>
+<br>
 
 ```bash
-python3 bugbro.py example.com --mode quick      # quick, halka scan
-python3 bugbro.py example.com --mode deep       # poora, gehra scan
-python3 bugbro.py targets.txt                   # kai websites (ek line me ek)
-python3 bugbro.py example.com --scope-file scope.txt   # program ka exact scope use karo
+python3 bugbro.py example.com --mode quick              # quick, halka scan
+python3 bugbro.py example.com --mode deep               # poora scan
+python3 bugbro.py targets.txt                           # kai websites, ek line me ek
+python3 bugbro.py example.com --scope-file scope.txt    # program ka exact scope follow karo
 ```
 
-| Option | Matlab |
-|--------|---------|
+| Option | Kya karta hai |
+|---|---|
 | `--mode quick\|deep` | Kitna gehra scan (default: `deep`) |
-| `--workdir PATH` | Output kahan save ho (default: website ke naam ka folder) |
+| `--workdir PATH` | Results kahan save hon (default: website ke naam ka folder) |
 | `--resume` | Ruka hua scan wahin se continue karo |
 | `--no-katana` | Bhaari crawler skip karo (tez aur halka) |
 | `--limit N` | Har step me zyada se zyada N links |
 | `--deny host1,host2` | In sub-websites ko kabhi mat chhuo |
-| `--scope-file scope.txt` | Program ka exact scope use karo (neeche dekho) |
-| `--rate-limit N` | Dheere chalo: jo tools support karte hain unke liye lagbhag N requests per second |
+| `--scope-file scope.txt` | Program ka exact scope follow karo (neeche dekho) |
+| `--rate-limit N` | Dheere chalo: lagbhag N requests per second, jo tools support karte hain unke liye |
 | `--only 02_subdomains,03_liveness` | Sirf kuch steps chalao |
-| `--json` | Aakhri report JSON me print karo |
+| `--json` | Sirf aakhri report JSON me print karo |
+| `--events` | Har step, command, saved file aur request ki ek JSON line print karo (web page yahi use karta hai) |
 
-Sab options dekhne ke liye: `python3 bugbro.py --help`.
+Saare options: `python3 bugbro.py --help`
 
-### Program scope files
+</details>
+
+<details>
+<summary><b>Program scope files</b></summary>
+<br>
 
 Bug bounty programs batate hain kya test kar sakte ho (*in scope*) aur kya nahi (*out of scope*).
-Wo list ek chhoti text file me likho. `+` matlab allowed, `-` matlab not allowed:
+Wo list ek chhoti text file me likho. `+` matlab allowed. `-` matlab not allowed.
 
 ```text
 + example.com
@@ -219,60 +405,95 @@ Wo list ek chhoti text file me likho. `+` matlab allowed, `-` matlab not allowed
 - admin.example.com      # ise (aur iske neeche kuch bhi) kabhi mat chhuo
 ```
 
-Scope file ke saath Bugbro un website names ko bhi mana kar deta hai jo private ya internal addresses pe point karte hain,
-aur apne crawlers ko sahi websites pe hi rakhta hai. Example: [`examples/scope.example.txt`](examples/scope.example.txt).
-Web page pe yahi rules **Advanced options** me paste karo.
+Scope file ke saath Bugbro un website names ko bhi mana kar deta hai jo private ya internal addresses pe point karte hain, aur apne crawlers ko sahi websites pe hi rakhta hai.
+Example: [`examples/scope.example.txt`](examples/scope.example.txt). Web page pe yahi rules **Advanced options** me paste karo.
 
----
+</details>
 
-## AI ke saath Bugbro (Bugbro Agent)
+<details>
+<summary><b>AI assistant ke saath Bugbro (Bugbro Agent)</b></summary>
+<br>
 
-**Bugbro Agent** se **Claude Code** ya **Cursor** jaisa AI assistant tumhare liye recon kar sakta hai,
-**scope ke bahar jaaye bina**:
+**Bugbro Agent** se **Claude Code** ya **Cursor** jaisa AI assistant tumhare liye recon kar sakta hai, **scope ke bahar jaaye bina**:
 
-- AI sirf wahi chhu sakta hai jo tumhari scope file allow karti hai. Ye code check karta hai, AI se request karke nahi.
-- Risky kaam (jaise port scan ya forms bhejna) ke liye pehle **tumhari** approval chahiye.
-- AI ka har kaam ek log me likha jata hai, jise baad me check kar sakte ho aur program ya client ke liye report bana sakte ho.
-
-**3 steps me setup:**
+- AI sirf wahi chhu sakta hai jo tumhari scope file allow karti hai. Ye code check karta hai, AI ke bharose nahi.
+- Risky kaam, jaise port scan ya forms bhejna, pehle **tumhari** approval maangte hain.
+- AI ka har kaam ek log me likha jata hai. Us log se program ya client ke liye report bana sakte ho.
 
 ```bash
-python3 bugbro_agent.py init scope.txt          # 1. scope file banao, phir use edit karo
+python3 bugbro_agent.py init scope.txt     # 1. scope file banao, phir use edit karo
 claude mcp add bugbro -- python3 "$PWD/bugbro_agent.py" serve --scope "$PWD/scope.txt"   # 2. Claude Code se jodo
 ```
 
 3. Claude se pucho: *"Recon the program in my scope file. Start passive, check what's alive, and give me the top leads."*
 
-📘 Poori guide (Cursor aur VS Code setup, approvals, audit reports, limits):
-**[docs/AGENT.md](docs/AGENT.md)** (English me)
+📘 Poori guide (Cursor aur VS Code setup, approvals, audit reports, limits), English me: **[docs/AGENT.md](docs/AGENT.md)**
+
+</details>
+
+<details>
+<summary><b>Folder layout aur tests</b></summary>
+<br>
+
+```text
+Bugbro/
+├── serve.py           # web page (yahan se shuru karo)
+├── ui/index.html      # web page ka design
+├── bugbro.py          # scanner
+├── scope_guard.py     # check karta hai kya scope me hai
+├── bugbro_agent.py    # Bugbro Agent, AI assistants ke liye
+├── docs/              # AGENT.md guide aur ek sample report
+├── examples/          # example scope file
+├── skills/            # Claude Code playbook
+├── tests/             # automatic tests
+└── runs/              # tumhare scan results (khud ban jata hai)
+```
+
+Tests chalao:
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+</details>
+
+<br>
 
 ---
 
-## Kuch shabd jo dikh sakte hain
+<br>
+
+## 📖 Kuch shabd jo dikh sakte hain
 
 | Shabd | Simple matlab |
 |---|---|
 | **Recon** | Test karne se pehle website ke baare me jaankari ikattha karna |
-| **Subdomain / sub-website** | Main website ke neeche ki website, jaise `shop.example.com` |
+| **Sub-website / subdomain** | Main website ke neeche ki website, jaise `shop.example.com` |
 | **Scope** | Kya test karne ki permission hai, uski list |
 | **Port** | Server ka numbered "darwaza". Websites aam taur pe 80 aur 443 use karti hain |
 | **Parameter / input** | Jo website tumse padhti hai, jaise link me `?id=5` |
+| **Exit code** | Command khatam hone pe jo number deti hai. `0` matlab theek se chali |
 | **CORS** | Rules jo decide karte hain kaunsi dusri websites kisi site ka data padh sakti hain |
 | **XSS** | Bug jisse koi website pe apni script chala sakta hai |
 | **SQL injection** | Bug jisse koi website ke database se baat kar sakta hai |
 | **Lead** | Haath se check karne layak cheez. Abhi confirmed bug nahi |
 | **Bug bounty** | Program jisme companies asli security bugs report karne ke paise deti hain |
-| **Exit code** | Command khatam hone pe jo number deti hai. `0` matlab theek se chali |
+
+<br>
 
 ---
 
-## Imaandari ki baat
+<br>
 
-Bugbro wahi report karta hai jo usne sach me dekha. Match ek **lead hai jise haath se check karna hai**,
-confirmed vulnerability nahi. Report karne se pehle hamesha khud verify karo.
+## 🤝 Imaandaar raho, safe raho
 
----
+Bugbro wahi report karta hai jo usne sach me dekha. Match ek **lead hai jise haath se check karna hai**, confirmed bug nahi.
+Report karne se pehle hamesha khud check karo, aur sirf wahi test karo jiski permission hai.
 
-*Bug bounty aur security seekhne wali community ke liye banaya gaya. Zimmedari se use karo. ❤️*
+<br>
 
-Released under the [MIT License](LICENSE) © Manish Jangra · [manishjangra.life](https://manishjangra.life)
+<p align="center">
+  Bug bounty aur security seekhne wali community ke liye banaya gaya. Zimmedari se use karo. ❤️
+  <br><br>
+  Released under the <a href="LICENSE">MIT License</a> © Manish Jangra · <a href="https://manishjangra.life">manishjangra.life</a>
+</p>
