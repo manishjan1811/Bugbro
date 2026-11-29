@@ -8,3 +8,7 @@ __pycache__/
 
 # os
 .DS_Store
+
+# Bugbro Agent: your scope files and local state (audit log, approvals, job output)
+scope.txt
+.bugbro-agent/
