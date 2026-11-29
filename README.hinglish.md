@@ -4,6 +4,7 @@
 </picture>
 
 <p align="center">
+  <a href="https://github.com/manishjan1811/Bugbro/actions/workflows/tests.yml"><img alt="Tests ka status" src="https://github.com/manishjan1811/Bugbro/actions/workflows/tests.yml/badge.svg"></a>
   <img alt="Python 3.9 ya naya" src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white">
   <img alt="pip se kuch install nahi karna" src="https://img.shields.io/badge/pip%20install-not%20needed-2f9e66">
   <img alt="macOS aur Linux pe chalta hai" src="https://img.shields.io/badge/macOS%20%7C%20Linux-works-555555?logo=apple&logoColor=white">
