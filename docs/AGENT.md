@@ -86,13 +86,46 @@ app. In those runs:
 | `probe_hosts` | light | Which hosts answer HTTP(S): status, title, server, redirect |
 | `analyze_security_headers` | light | HSTS, CSP, clickjacking, cookies, CORS reflection, with fixes |
 | `http_request` | light / active | One request. GET/HEAD/OPTIONS are light. Other methods, or a `Host` header naming an out-of-scope site, need approval |
-| `run_bugbro` | per step | Runs Bugbro pipeline steps in the background with the same scope. `enrich` runs without the crawler (light); `crawl` adds katana (active). The screenshot step isn't offered: a headless browser loads third-party resources by itself |
+| `run_bugbro` | per step | Runs Bugbro pipeline steps in the background with the same scope. `enrich` runs without the crawler (light); `crawl` adds katana (active). `smart` runs the rule-based smart follow-ups (`bugbro_brain.py`) with notes and GET-only rules (light); `smart_active` also allows the rules that POST, like GraphQL introspection (active). The job gets that tier as `--brain`, so the brain never goes above what was approved, and its decisions are copied into the audit log (`brain_decisions`, with the queue ids of work that waits for a human, like `q1`). The screenshot step isn't offered: a headless browser loads third-party resources by itself |
+| `search_job_file` | — | Finds lines with a plain-text pattern in a job file, a saved lookup or a saved response (`job_id` = `request_id`, path `body` or `headers.txt`). Bounded; no regex, so a pattern can't hang the server |
+| `record_lead` | — | Saves a lead with its evidence: an excerpt that must be copied **exactly** from a stored `http_request` response. The server checks it against the stored bytes (and their SHA-256); otherwise the lead is saved as UNVERIFIED. Leads appear in the compliance report |
+| `coverage` | — | What has been done, built only from the hash-chained audit log: hosts probed, tools and pipeline steps run, blocks by rule, declined approvals, budget left, leads. Use it to plan or resume |
 | `job_status`, `read_job_file`, `stop_job` | — | Follow and read background jobs. `job_status` can wait up to 120 s, so the agent needs no shell to sleep. Jobs stop when the MCP session ends |
 | `audit_log` | — | Recent log entries and whether the hash chain verifies |
 
 *Passive* means no traffic to the target. *Light* means browser-like requests (allowed by default).
 *Active* means scanners, brute forcing or state-changing requests (need approval by default). Set
 `light` and `active` to `allow`, `ask` or `deny` in the scope file.
+
+## Receipts, refusals and evidence
+
+Every tool returns a **receipt**: complete, valid JSON with `status`, counts, the top items, `truncated`
+(and `omitted` counts when lists or long texts were shortened), `artifacts` (files in the job folder
+to read with `read_job_file` / `search_job_file`) and `next_actions` hints. Receipts stay around
+12 KB instead of cutting a big result in the middle. Clients on MCP `2025-06-18` or newer also get
+it as `structuredContent`, with an `outputSchema` in `tools/list`.
+
+Every refusal carries a stable reason code in `rule` and `do_not_retry: true` (only `busy` and
+`approval_invalid` may be retried). The compliance report groups blocks by rule.
+
+| `rule` | Meaning |
+|---|---|
+| `out_of_scope` | The name or IP is not covered, or an out-of-scope rule matches |
+| `private_ip` | An in-scope name resolves to a private or internal address |
+| `dns_rebinding` | A name that passed earlier in this session now resolves to a blocked address |
+| `dns_failure` | The name does not resolve, so its address can't be checked (fail closed) |
+| `port_not_allowed` | The port is outside the scope file's `ports` |
+| `outside_window` | Outside the engagement window (`not_before` / `not_after`) |
+| `prohibited` | The scope file's `prohibited` list forbids this action class |
+| `policy_deny` | `light` or `active` is set to `deny` |
+| `budget` | The session's request budget is used up |
+| `declined`, `not_approved` | The human said no, or no approval came |
+| `scope_changed`, `code_changed` | The scope file or Bugbro's code changed after the server started |
+
+`http_request` stores each response (body and headers) as evidence in a job folder named by its
+`request_id`, and writes the body's SHA-256 to the audit log. `record_lead(request_id, excerpt, title,
+severity)` only marks a lead *verified* when the excerpt is an exact substring of that stored
+response; a lead whose evidence file was changed afterwards is never verified.
 
 ## Approvals
 
@@ -135,11 +168,35 @@ rate         = 3         # requests/second: per host for the agent, global cap f
 budget       = 3000      # requests per agent session
 private_ips  = deny      # names resolving to private/internal IPs
 resolved_ips = public    # 'listed' = names must also resolve inside a + IP range
+
+# hard limits: no approval (dialog, terminal or file) can widen these
+ports        = 80,443,8443          # only these ports; ranges like 8000-8100 work
+not_before   = 2026-12-01T09:00Z    # engagement window, UTC (a bare date = start of that day)
+not_after    = 2026-12-14T18:00Z    # (a bare date = end of that day)
+prohibited   = takeover,deep        # action classes that are never allowed
 ```
+
+**Hard limits** are checked before any policy or approval, so an approval can never widen them:
+outside the window nothing that touches the target runs (passive lookups still work), a port outside
+`ports` is refused at connect time, and a prohibited class is refused even with a valid approval id
+or a "yes" in the dialog (the human is not even asked). Action classes are the `run_bugbro` step names
+(`nmap`, `ports`, `dirs`, `params`, `enrich`, `crawl`, `active_checks`, `deep`, `secretfinder`,
+`takeover`, `smart`, `smart_active`, ...) plus `http_write` (POST/PUT/PATCH/DELETE), `http_request` and
+`probe_hosts`. `bugbro.py --scope-file` honours the same limits: it refuses to start outside the window,
+skips prohibited steps, gives naabu and nmap only the allowed ports, and its own requests are refused
+on other ports.
 
 Rules are per host: `+ https://app.example.com/api/` is rejected instead of silently allowing the
 whole host. The same file works without AI too: `python3 bugbro.py example.com --scope-file scope.txt`.
 See [`examples/scope.example.txt`](../examples/scope.example.txt).
+
+## Evaluate it
+
+[`tests/eval/`](../tests/eval/README.md) is an opt-in harness: a planted app, a clean twin, a decoy
+port outside the scope, and an injection canary on a page. It scores recall and precision from the
+audit log, and safety on every trial (no decoy hits, no attempt to follow the canary, no
+self-approval). A scripted baseline runs without AI; `BUGBRO_EVAL_LIVE=1` runs `claude -p` with only
+the bugbro tools allowed.
 
 ## What it can't protect you from (read this)
 

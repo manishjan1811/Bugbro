@@ -1,0 +1,45 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest Python that Bugbro supports. setup-python has no 3.9 build
+          # for Ubuntu 26.04 (ubuntu-latest), so this one runs on 24.04.
+          - python: "3.9"
+            os: ubuntu-24.04
+          # Newest stable 3.x release.
+          - python: "3.x"
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Show Python version
+        run: python --version
+
+      # Bugbro uses only the Python standard library, so there is nothing to pip install.
+      - name: Run the test suite
+        run: python -m unittest discover -s tests -v
