@@ -253,7 +253,7 @@ When the scan ends, you see some numbers and a list of saved files.
 | ⚪ | **Sub-websites found** | Names found under your website |
 | ⚪ | **Online** | Sub-websites that answered. These are the ones to test |
 | ⚪ | **Links with inputs** | Links that take input, like `?id=5`. Good places to test by hand |
-| 🟠 | **Known-issue matches** | Matches from *nuclei* templates (Deep scan). Each website also gets the templates for the technology it runs, like WordPress or Nginx |
+| 🟠 | **Known-issue matches** | Matches from *nuclei* templates (Deep scan). Only safe kinds of templates run: never password guessing, exploits or fuzzing |
 | 🟠 | **Risky CORS** | Other websites might be able to read private data |
 | 🟠 | **Possible takeovers** | Sub-websites that someone else might be able to claim |
 | 🟠 | **Path traversal** | The website might show files it should keep private |
@@ -483,6 +483,7 @@ python3 bugbro.py example.com --scope-file scope.txt    # follow a program's exa
 | `--brain off\|notes\|light\|active` | Highest level for the smart step (default: `active` in Deep, `light` in Quick) |
 | `--brain-budget N` | Most extra requests the smart step may send (default: 250) |
 | `--fuzz-all` | Send every test to every link input, instead of only the inputs whose name fits the test |
+| `--nuclei-tech` | Step 13 also checks the admin-panel templates for the technology each website runs (like Tomcat or WordPress). Off by default. It never adds password-guessing or exploit templates |
 | `--oast` | Listen for SSRF callbacks with `interactsh-client`. Each test request gets its own token, so a callback points to one exact link and input: an HTTP callback is **CONFIRMED**, a DNS-only one is **LIKELY**. Use your own server with `--oast-server` (a public server sees the target's links) |
 | `--collect-oast FILE` | Match callbacks that arrived later (an `interactsh-client -json` file) with an earlier scan's tokens. Sends nothing |
 | `--json` | Print only the final report, as JSON |

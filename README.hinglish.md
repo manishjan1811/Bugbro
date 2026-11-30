@@ -255,7 +255,7 @@ Scan khatam hone pe kuch numbers aur saved files ki list dikhti hai.
 | ⚪ | **Sub-websites mili** | Tumhari website ke neeche mile naam |
 | ⚪ | **Online** | Jin sub-websites ne jawab diya. Inhi ko test karna hai |
 | ⚪ | **Input wale links** | Jo links input lete hain, jaise `?id=5`. Haath se test karne ki achhi jagah |
-| 🟠 | **Known issues** | *nuclei* templates ke matches (Deep scan). Har website ko uski technology ke templates bhi milte hain, jaise WordPress ya Nginx |
+| 🟠 | **Known issues** | *nuclei* templates ke matches (Deep scan). Sirf safe tarah ke templates chalte hain: password guess karna, exploit ya fuzzing kabhi nahi |
 | 🟠 | **Risky CORS** | Dusri websites shayad private data padh sakti hain |
 | 🟠 | **Possible takeovers** | Sub-websites jo shayad koi aur claim kar sakta hai |
 | 🟠 | **Path traversal** | Website shayad wo files dikha rahi hai jo private honi chahiye |
@@ -485,6 +485,7 @@ python3 bugbro.py example.com --scope-file scope.txt    # program ka exact scope
 | `--brain off\|notes\|light\|active` | Smart step ka sabse upar ka level (default: Deep me `active`, Quick me `light`) |
 | `--brain-budget N` | Smart step zyada se zyada kitni extra requests bheje (default: 250) |
 | `--fuzz-all` | Har test har link input ko bhejo, sirf un inputs ko nahi jinka naam test se match karta hai |
+| `--nuclei-tech` | Step 13 har website ki technology (jaise Tomcat ya WordPress) ke admin-panel templates bhi chalata hai. Default me band. Password guess karne ya exploit wale templates kabhi nahi jodta |
 | `--oast` | `interactsh-client` se SSRF callbacks suno. Har test request ka apna token hota hai, to callback ek exact link aur input batata hai: HTTP callback **CONFIRMED**, sirf DNS wala **LIKELY**. Apna server `--oast-server` se do (public server target ke links dekh leta hai) |
 | `--collect-oast FILE` | Baad me aaye callbacks (`interactsh-client -json` file) ko pichhle scan ke tokens se milao. Kuch nahi bhejta |
 | `--json` | Sirf aakhri report JSON me print karo |
