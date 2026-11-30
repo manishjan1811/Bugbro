@@ -261,6 +261,7 @@ class StepResult:
     discovered: Optional[int] = None
     truncated: bool = False
     out_of_scope_dropped: int = 0
+    retry_now: bool = True  # False: PARTIAL because hosts were paused; only a later --resume helps
 
 
 @dataclass
@@ -1031,9 +1032,14 @@ PASSIVE_SOURCES = {"crt.sh"}
 # ---------------------------------------------------------------------------
 MAX_COOLDOWN = 300
 DEFAULT_COOLDOWN = 30
+COOLDOWN_WAIT_MAX = 60  # a cool-down this short is waited out instead of dropping the request
+_DROPPED: dict = {}     # step tag -> requests not sent because their host was paused / cooling down
 _HOST_HEALTH: dict = {}
 _HEALTH_LOCK = threading.Lock()
-_NOT_NETWORK_ERRORS = ("refused", "cancelled", "host paused", "cooling down", "not a fetchable", "not an allowed")
+# Errors Bugbro itself produces without touching the network (exact prefixes). A real
+# "[Errno 61] Connection refused" is a network error and counts toward --max-host-errors.
+_NOT_NETWORK_ERRORS = ("refused: ", "refused by scope guard", "<urlopen error refused by scope guard",
+                       "cancelled: ", "host paused", "cooling down", "not a fetchable", "not an allowed")
 
 
 class _RateGate:
@@ -1058,12 +1064,21 @@ class _RateGate:
         return r / 2 if r and host in self.slow_hosts else r
 
     def take(self, host: str) -> Optional[str]:
-        """Wait for this host's next slot. Returns a reason instead when it is cooling down."""
+        """Wait for this host's next slot. A short Retry-After cool-down is waited out (the request
+        is still sent, later); a long one returns a reason instead."""
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                left = self.cooldown.get(host, 0) - now
+            if left <= 0:
+                break
+            if left > COOLDOWN_WAIT_MAX:
+                return f"cooling down after Retry-After ({left:.0f}s left)"
+            if _cancelled():
+                return "cancelled: step timeout exceeded"
+            time.sleep(min(left, 1.0))
         with self.lock:
             now = time.monotonic()
-            until = self.cooldown.get(host, 0)
-            if now < until:
-                return f"cooling down after Retry-After ({until - now:.0f}s left)"
             t = now
             if self.global_rate:
                 t = max(t, self.next_global)
@@ -1086,15 +1101,17 @@ def host_paused(host: str) -> Optional[str]:
 
 
 def _retry_after_seconds(value: Optional[str]) -> int:
-    if not value:
-        return DEFAULT_COOLDOWN
-    v = str(value).strip()
-    if v.isdigit():
-        return int(v)
-    try:  # HTTP-date form
+    """Seconds from a Retry-After header (target data: never trust its shape). Plain ASCII digits
+    (at most 6) or an HTTP-date; anything else, or anything odd, means the default cool-down."""
+    try:
+        v = str(value or "").strip()
+        if not v:
+            return DEFAULT_COOLDOWN
+        if re.fullmatch(r"[0-9]{1,6}", v):
+            return min(int(v), 86400)
         from email.utils import parsedate_to_datetime
-        return max(0, int(parsedate_to_datetime(v).timestamp() - time.time()))
-    except (TypeError, ValueError, IndexError, OverflowError):
+        return max(0, min(86400, int(parsedate_to_datetime(v).timestamp() - time.time())))
+    except Exception:  # noqa: BLE001 - superscript digits, huge numbers, bad dates ...
         return DEFAULT_COOLDOWN
 
 
@@ -1113,7 +1130,7 @@ def _note_health(host: str, f: "Fetch") -> None:
                 h["paused"] = newly = label + ("" if h["pushback"] < 2 else " (again)")
             else:
                 cooling = (label, secs)
-        elif f.status == 0 and f.error and not any(x in f.error.lower() for x in _NOT_NETWORK_ERRORS):
+        elif f.status == 0 and f.error and not any(f.error.lower().startswith(x) for x in _NOT_NETWORK_ERRORS):
             h["errors"] += 1
             if h["errors"] >= _GATE.max_errors:
                 h["paused"] = newly = f"{h['errors']} network errors in a row (last: {f.error[:80]})"
@@ -1170,19 +1187,6 @@ def save_host_health(ctx: "Ctx") -> None:
         ctx.path("host_health.json").write_text(json.dumps(data, indent=2))
 
 
-def load_host_health(ctx: "Ctx") -> None:
-    p = ctx.path("host_health.json")
-    try:
-        data = json.loads(p.read_text()) if p.exists() else {}
-    except ValueError:
-        data = {}
-    with _HEALTH_LOCK:
-        for h, v in (data or {}).items():
-            if isinstance(v, dict):
-                _HOST_HEALTH[str(h)] = {"errors": int(v.get("errors") or 0), "pushback": int(v.get("pushback") or 0),
-                                        "paused": v.get("paused")}
-
-
 def _merge_headers(items) -> dict:
     """Keep every value of a repeated header (WWW-Authenticate: Negotiate + NTLM), joined
     with ', ', instead of only the last one."""
@@ -1202,10 +1206,13 @@ def http_fetch(url: str, method: str = "GET", headers: Optional[dict] = None,
     paused = host_paused(host) if host else None
     if paused:
         f = Fetch(0, {}, b"", error=f"host paused for this run: {paused}")
+        _DROPPED[_CUR_STEP] = _DROPPED.get(_CUR_STEP, 0) + 1
     else:
         waiting = _GATE.take(host) if host and not _cancelled() else None
         if waiting:
             f = Fetch(0, {}, b"", error=waiting)
+            if waiting.startswith("cooling down"):
+                _DROPPED[_CUR_STEP] = _DROPPED.get(_CUR_STEP, 0) + 1
         else:
             f = _http_fetch(url, method, headers, data, timeout, allow_redirects, max_body, scope_check, passive_source)
             if host:
@@ -1595,8 +1602,45 @@ def httpx_profile_lines(stdout: str) -> tuple:
 
 # ---- technology -> nuclei tags (step 13) ----
 NUCLEI_BASE_TAGS = ("exposure", "misconfig", "takeover")
-NUCLEI_EXCLUDE_TAGS = "intrusive,dos,fuzz"
+# Never run, whatever the tags or technology say: credential guessing (default-login,
+# bruteforce), exploitation (rce, sqli, xss, lfi, rfi, ssrf, oast), fuzzing/DAST, DoS,
+# and template types that execute code or drive a browser. Bugbro's rule: default or
+# weak passwords only by hand, and only if the program allows it.
+NUCLEI_DENY_TAGS = ("default-login,bruteforce,brute-force,intrusive,dos,fuzz,rce,sqli,xss,lfi,rfi,ssrf,oast,"
+                    "dast,headless,code")
+NUCLEI_DENY_TYPES = "headless,code,javascript"
+# With --nuclei-tech, a host's technology may only NARROW extra safe categories to its own
+# templates (a tomcat host also gets tomcat 'panel' templates); it never adds new kinds of checks.
+TECH_SAFE_EXTRA = ("panel",)
 TECH_TAG_STOP = {"tech", "waf", "favicon"}
+# Vendor / platform words that would pull in every product of that vendor (apache -> activemq,
+# airflow, ofbiz ...). A technology name only counts as a tag when it names one product.
+TECH_GENERIC = {"apache", "google", "microsoft", "amazon", "aws", "azure", "oracle", "ibm", "adobe", "cisco",
+                "vmware", "sap", "atlassian", "cloudflare", "php", "java", "python", "ruby", "perl", "go",
+                "javascript", "http", "https", "server", "cdn", "hsts", "jquery", "bootstrap", "font-awesome"}
+_SAFE_TAG = re.compile(r"^[a-z0-9][a-z0-9._-]{0,60}$")
+# Product names whose nuclei tag is not the whole name (used after nuclei-templates' own
+# wappalyzer-mapping.yml). Mapping, not word splitting: "Apache Tomcat" -> tomcat, never apache.
+BUGBRO_TECH_MAP = {
+    "apache tomcat": ["tomcat"], "microsoft iis": ["iis"], "iis": ["iis"], "spring boot": ["springboot"],
+    "atlassian jira": ["jira"], "atlassian confluence": ["confluence"], "atlassian bitbucket": ["bitbucket"],
+    "adobe experience manager": ["aem"], "microsoft sharepoint": ["sharepoint"], "microsoft exchange server": ["exchange"],
+    "oracle weblogic server": ["weblogic"], "ibm websphere": ["websphere"], "vmware vcenter": ["vcenter"],
+    "apache solr": ["solr"], "apache airflow": ["airflow"], "apache activemq": ["activemq"],
+}
+
+
+def nuclei_filter_args(tech_tags: tuple = ()) -> list:
+    """Template selection for step 13. Base: exposure/misconfig/takeover. With tech tags, the only
+    addition is TECH_SAFE_EXTRA templates that also carry one of the host's tech tags (via -tc).
+    The deny tags and types always apply."""
+    tech_tags = tuple(t for t in tech_tags if _SAFE_TAG.match(t))
+    args = ["-tags", ",".join(NUCLEI_BASE_TAGS + (TECH_SAFE_EXTRA if tech_tags else ())),
+            "-etags", NUCLEI_DENY_TAGS, "-ept", NUCLEI_DENY_TYPES]
+    if tech_tags:
+        extra = " && ".join(f"!contains(tags,'{c}')" for c in TECH_SAFE_EXTRA)
+        args += ["-tc", f"({extra}) || " + " || ".join(f"contains(tags,'{t}')" for t in tech_tags)]
+    return args
 
 
 def _templates_dir() -> Optional[Path]:
@@ -1636,16 +1680,17 @@ def load_tech_mapping(tpl: Optional[Path]) -> dict:
 
 def tech_to_tags(techs: list, mapping: dict, known: Optional[dict]) -> list:
     """httpx/wappalyzer technology names -> nuclei tags that really exist: the mapping file first,
-    else the lower-cased name (spaces -> '-') and its words; versions, 'tech', 'waf', 'favicon' dropped."""
+    else the whole lower-cased name (spaces -> '-', or removed). Names are NOT split into words,
+    and vendor/generic words, versions, 'tech', 'waf' and 'favicon' are dropped."""
     tags = set()
     for t in techs:
         name = str(t).split(":", 1)[0].strip().lower()
         if not name:
             continue
-        cands = mapping.get(name) or [name.replace(" ", "-")] + re.split(r"[\s/]+", name)
+        cands = mapping.get(name) or BUGBRO_TECH_MAP.get(name) or [name.replace(" ", "-"), name.replace(" ", "")]
         for c in cands:
             c = c.strip()
-            if not c or c in TECH_TAG_STOP or re.fullmatch(r"[\d.]+", c):
+            if not c or c in TECH_TAG_STOP or c in TECH_GENERIC or re.fullmatch(r"[\d.]+", c) or not _SAFE_TAG.match(c):
                 continue
             if known is not None and known.get(c, 0) > 0:
                 tags.add(c)
@@ -1778,20 +1823,30 @@ def step_dirs(ctx: Ctx) -> StepResult:
     base = http_fetch(f"https://{ctx.domain}/bugbro-baseline-{randstr(10)}", timeout=10, scope_check=ctx.traffic_ok)
     catch_all = 200 <= base.status < 300
     rate = tool_rate(ctx)
-    r = run_capture(["feroxbuster", "-u", f"https://{ctx.domain}", "--silent", "-d", "6", "-w", wordlist]
+    # --silent --json: one JSON object per response, with status and size, so the catch-all filter
+    # can work (plain --silent prints bare URLs only).
+    r = run_capture(["feroxbuster", "-u", f"https://{ctx.domain}", "--silent", "--json", "-d", "6", "-w", wordlist]
                     + (["--rate-limit", str(max(1, int(rate)))] if rate else []), timeout=ctx.tool_timeout(3))
-    lines = sorted(set(ln.strip() for ln in r.stdout.splitlines() if ln.strip()))
+    found: dict = {}
+    for ln in r.stdout.splitlines():
+        ln = ln.strip()
+        try:
+            rec = json.loads(ln) if ln.startswith("{") else None
+        except ValueError:
+            rec = None
+        if isinstance(rec, dict):
+            if rec.get("type", "response") == "response" and isinstance(rec.get("url"), str):
+                found[rec["url"]] = (rec.get("status"), rec.get("content_length"))
+        elif _URL_LINE_RE.match(ln):  # an older feroxbuster without --json support: URLs only
+            found.setdefault(ln, (None, None))
     dropped = 0
     if catch_all:
         blen = len(base.body or b"")
-        kept = []
-        for ln in lines:
-            m = re.match(r"^(\d{3})\s+\S+\s+\S+\s+\S+\s+(\d+)c\s", ln)
-            if m and int(m.group(1)) == base.status and abs(int(m.group(2)) - blen) <= max(16, blen // 100):
+        for url, (st, size) in list(found.items()):
+            if st == base.status and isinstance(size, int) and abs(size - blen) <= max(16, blen // 100):
+                del found[url]
                 dropped += 1
-                continue
-            kept.append(ln)
-        lines = kept
+    lines = sorted(found)
     write_lines(ctx.path("directories.txt"), lines)
     detail = which + (f"; catch-all host: {dropped} line(s) matching a random path's page dropped" if catch_all else "")
     if r.timed_out:
@@ -2168,7 +2223,11 @@ def step_tierA(ctx: Ctx) -> StepResult:
     jwt_notes = []
     weak = 0
     for t in jwt_tokens[:50]:
-        out = brain.analyze_jwt(t)
+        try:
+            out = brain.analyze_jwt(t)
+        except Exception as e:  # noqa: BLE001 - analyze_jwt should not raise; belt and braces
+            jwt_notes.append(f"{brain.token_label(t)} [error] could not analyze ({type(e).__name__})")
+            continue
         weak += any("the secret is" in r for r in out.results)
         jwt_notes.append(f"{brain.token_label(t)} [{out.severity}] " + "; ".join(out.results))
     write_lines(ctx.path("jwt_findings.txt"), jwt_notes)
@@ -2598,7 +2657,7 @@ def _hosts_signature(hosts: list[str]) -> str:
     return hashlib.sha256("\n".join(hosts).encode()).hexdigest()[:16]
 
 
-def _load_chunk_state(path: Path, hosts_sig: str) -> set[int]:
+def _load_chunk_state(path: Path, hosts_sig: str) -> set:
     """Chunk-done state is only valid for the exact host list it was computed
     against - "chunk 2" is a meaningless index on its own, since it names a
     position, not a set of hosts. Found live: a 12-host sample run's chunk
@@ -2620,7 +2679,7 @@ def _load_chunk_state(path: Path, hosts_sig: str) -> set[int]:
     return set()
 
 
-def _save_chunk_state(path: Path, hosts_sig: str, done: set[int]) -> None:
+def _save_chunk_state(path: Path, hosts_sig: str, done: set) -> None:
     try:
         path.write_text(json.dumps({"hosts_sig": hosts_sig, "done": sorted(done)}))
     except Exception:
@@ -2649,27 +2708,33 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
         # today's time budget picks up at host 41 next time instead of
         # starting over (or being all-or-nothing).
         chunk_size = max(1, ctx.args.nuclei_chunk_size)
-        # Hosts with the same detected technology share one nuclei run with those extra tags
-        # (wordpress, nginx, tomcat, ...), so each host gets its tech's templates on top of
-        # exposure/misconfig/takeover. Chunks never mix tag sets.
-        tech = host_tech_tags(ctx)
+        # --nuclei-tech (opt-in): hosts with the same detected technology share chunks, and those
+        # chunks also run the host's tech 'panel' templates. The tech only narrows safe categories
+        # (nuclei_filter_args); the deny list always applies. Chunks never mix tag sets.
+        tech = host_tech_tags(ctx) if getattr(ctx.args, "nuclei_tech", False) else {}
         groups: dict = {}
         for h in hosts:
             groups.setdefault(tuple((tech.get(h) or {}).get("tags") or []), []).append(h)
         chunks = [(tags, groups[tags][i:i + chunk_size])
                   for tags in sorted(groups) for i in range(0, len(groups[tags]), chunk_size)]
-        hosts_sig = _hosts_signature([",".join(t) + "|" + h for t, part in chunks for h in part])
+        # The state is signed with the host list only, and each chunk has its own key, so a
+        # template update or a different grouping re-runs some chunks but never forgets the
+        # ones already done (and never wipes their findings).
+        hosts_sig = _hosts_signature(sorted(hosts))
+        keys = [hashlib.sha256((",".join(t) + "|" + "\n".join(part)).encode()).hexdigest()[:16] for t, part in chunks]
         if tech:
             ctx.path("nuclei_tech_tags.json").write_text(json.dumps(tech, indent=2))
             tagged = [f"{','.join(t)}({len(hs)})" for t, hs in sorted(groups.items()) if t]
             notes.append("tech-tags:" + (" ".join(tagged) if tagged else "none matched"))
+        elif getattr(ctx.args, "nuclei_tech", False):
+            notes.append("tech-tags:none (no httpx JSON profile or nuclei-templates stats)")
         else:
-            notes.append("tech-tags:off (no httpx JSON profile or nuclei-templates stats)")
+            notes.append("tech-tags:off (opt in with --nuclei-tech)")
         state_file = ctx.path("nuclei_chunks_state.json")
-        done_chunks = _load_chunk_state(state_file, hosts_sig)
+        done_chunks = {k for k in _load_chunk_state(state_file, hosts_sig) if k in set(keys)}
         findings_file = ctx.path("nuclei_findings.txt")
-        if not done_chunks:
-            write_lines(findings_file, [])  # fresh start only - a resume keeps prior chunks' output
+        if not done_chunks and not (getattr(ctx.args, "resume", False) or getattr(ctx.args, "resume_trust", False)):
+            write_lines(findings_file, [])  # a new run starts clean; a resume always keeps earlier findings
         per_host_rate = _load_nuclei_rate(ctx)
         step_deadline = t0 + max(60, ctx.args.step_timeout - 30)
         chunk_fail = False
@@ -2677,7 +2742,7 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
 
         chunk_t0 = time.time()
         for idx, (chunk_tags, chunk) in enumerate(chunks):
-            if idx in done_chunks:
+            if keys[idx] in done_chunks:
                 continue
             remaining = step_deadline - time.time()
             if remaining < 30:
@@ -2690,8 +2755,7 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
             chunk_file = ctx.path(f".nuclei_chunk_{idx}.txt")
             write_lines(chunk_file, chunk)
             r = run_capture_tracked(
-                ["nuclei", "-l", str(chunk_file), "-tags", ",".join(NUCLEI_BASE_TAGS + chunk_tags),
-                 "-etags", NUCLEI_EXCLUDE_TAGS,
+                ["nuclei", "-l", str(chunk_file)] + nuclei_filter_args(chunk_tags) + [
                  "-rate-limit", str(min(ctx.args.nuclei_rate, ctx.args.rate_limit or ctx.args.nuclei_rate)), "-silent",
                  # Explicit, tighter than nuclei's own defaults (10s/1 retry/30
                  # errors) - bounds how long one slow/dead host can stall a
@@ -2714,7 +2778,7 @@ def step_nuclei_takeover(ctx: Ctx) -> StepResult:
             observed = (r.elapsed / len(chunk)) * 1.3 if chunk else per_host_rate
             per_host_rate = max(per_host_rate, observed)
             _save_nuclei_rate(ctx, per_host_rate)
-            done_chunks.add(idx)
+            done_chunks.add(keys[idx])
             emit_progress(len(done_chunks), len(chunks), "nuclei chunk", chunk_t0, force=True)
             _save_chunk_state(state_file, hosts_sig, done_chunks)
 
@@ -2975,9 +3039,8 @@ def tool_present(name: str) -> bool:
 
 
 def _scope_fingerprint(ctx: Ctx) -> str:
-    if ctx.guard is not None:
-        return ctx.guard.sha256
-    return hashlib.sha256(f"apex={ctx.domain};deny={','.join(sorted(ctx.deny))}".encode()).hexdigest()
+    base = ctx.guard.sha256 if ctx.guard is not None else f"apex={ctx.domain}"
+    return hashlib.sha256(f"{base};deny={','.join(sorted(ctx.deny))}".encode()).hexdigest()
 
 
 def _step_options(ctx: Ctx, tag: str) -> dict:
@@ -3059,6 +3122,10 @@ def reset_checkpoints(ctx: Ctx) -> None:
     if ctx.ckpt_dir.exists():
         shutil.rmtree(ctx.ckpt_dir)
     ctx.ckpt_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        (ctx.workdir / "host_health.json").unlink()
+    except OSError:
+        pass
 
 
 def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], resume, step_timeout: int) -> None:
@@ -3092,6 +3159,7 @@ def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], 
     refresh_host_hints(ctx)
     title(title_)
     _CUR_STEP = tag
+    _DROPPED.pop(tag, None)
     emit("step_start", tag=tag, title=title_, tools=STEP_TOOLS.get(tag, []))
     t0 = time.time()
     beat_stop = threading.Event()
@@ -3111,6 +3179,14 @@ def run_stage(ctx: Ctx, tag: str, title_: str, fn: Callable[[Ctx], StepResult], 
     except Exception as e:  # noqa: BLE001 - a single step must never kill the run
         result = StepResult(title_, "FAIL", time.time() - t0, detail=f"unhandled exception: {e}")
     beat_stop.set()
+    dropped = _DROPPED.pop(tag, 0)
+    if dropped and result.status == "OK":
+        # Some requests were never sent: this step is not complete, so it must not be checkpointed
+        # as done. An immediate retry would hit the same paused host, so only --resume retries it.
+        result.status = "PARTIAL"
+        result.retry_now = False
+        result.detail = (result.detail + "; " if result.detail else "") + \
+            f"{dropped} request(s) not sent because a host was paused or asked to wait (run --resume later)"
     ctx.record(result)
     ctx.results_by_tag[tag] = result
     emit("step_end", tag=tag, title=title_, status=result.status, secs=round(result.duration, 1),
@@ -3516,6 +3592,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-sample-per-host", type=int, default=4)
     p.add_argument("--oast-root", default="", help="your OAST provider's root domain, e.g. abc.oast.pro")
     p.add_argument("--cors-test-origin", default="https://attacker.example")
+    p.add_argument("--nuclei-tech", action="store_true",
+                   help="step 13: also run the 'panel' templates of each host's detected technology (from the "
+                        "04_visual profile). Tech can only narrow safe categories; default-login, bruteforce, "
+                        "rce, fuzzing and code/headless templates are always excluded")
     p.add_argument("--oast", action="store_true",
                    help="run interactsh-client during 10_tierA and match SSRF callbacks to the exact request "
                         "(HTTP callback = CONFIRMED, DNS only = LIKELY). Uses --oast-server / BUGBRO_OAST_SERVER when "
@@ -3613,9 +3693,12 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
     _RUN_WORKDIR = workdir
     _HTTP_SEEN = {}
     reset_host_state()
+    try:  # host health describes THIS run only: an old pause must never come back on a later run
+        ctx.path("host_health.json").unlink()
+    except OSError:
+        pass
     interrupted = sorted(p.stem for p in ctx.ckpt_dir.glob("*.inprogress"))
     if resume:
-        load_host_health(ctx)
         if interrupted:
             log(f"[RESUME] resuming {len(interrupted)} interrupted step(s): {', '.join(interrupted)}")
     for stale in ctx.ckpt_dir.glob("*.inprogress"):
@@ -3653,6 +3736,7 @@ def run_for_domain(domain: str, args: argparse.Namespace) -> int:
         retries = 0
         while (ctx.results_by_tag.get(tag) is not None
                and ctx.results_by_tag[tag].status == "PARTIAL"
+               and ctx.results_by_tag[tag].retry_now
                and retries < args.max_partial_retries):
             retries += 1
             log(f"[AUTO-RETRY {retries}/{args.max_partial_retries}] {title_} returned PARTIAL - "

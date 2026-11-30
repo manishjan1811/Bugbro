@@ -72,6 +72,7 @@ DEFAULT_BUDGET = 250
 STATE_VERSION = 1
 PAUSE_AFTER_TIMEOUTS = 3
 MAX_BODY_TEXT = 300_000
+SCAN_BODY_MAX = 65_536  # scan_body looks at the first 64 KB: enough for error pages, and bounded
 
 # What each decision "action" means, for people reading the summary.
 ACTION_TEXT = {
@@ -350,11 +351,11 @@ class Facts:
 LISTING_RE = re.compile(r"<title>\s*Index of /|<h1>\s*Index of /|Directory listing for /|\[To Parent Directory\]",
                         re.I)
 STACK_TRACE_PATTERNS = (
-    ("Java", re.compile(r"(?:Exception|Error)\b[^\n]{0,300}\n\s*at [A-Za-z_$][\w$]*(?:\.[\w$<>]+)+\(")),
+    ("Java", re.compile(r"(?:Exception|Error)\b[^\n]{0,300}\n[ \t]{0,40}at [A-Za-z_$][\w$]{0,100}(?:\.[\w$<>]{1,100}){1,30}\(")),
     (".NET", re.compile(r"Server Error in '[^']{0,200}' Application|\bat System\.[\w.`]+\(|System\.\w+Exception:")),
     ("Python", re.compile(r"Traceback \(most recent call last\):")),
-    ("PHP", re.compile(r"(?:Fatal error|Uncaught [\w\\]+)[^\n]{0,300} in /[^\n]{1,300} on line \d+|Stack trace:\s*\n?#0 ")),
-    ("Node.js", re.compile(r"\n\s+at [\w.<>$]+ \((?:/|[A-Z]:\\)[^)\n]{1,300}:\d+:\d+\)")),
+    ("PHP", re.compile(r"(?:Fatal error|Uncaught [\w\\]{1,200})[^\n]{0,300} in /[^\n]{1,300} on line \d+|Stack trace:[ \t]{0,10}\n?#0 ")),
+    ("Node.js", re.compile(r"\n[ \t]{1,40}at [\w.<>$]{1,200} \((?:/|[A-Z]:\\)[^)\n]{1,300}:\d+:\d+\)")),
     ("Django debug page", re.compile(r"You're seeing this error because you have <code>DEBUG = True</code>")),
     ("Rails", re.compile(r"ActionController::RoutingError|ActiveRecord::\w+Error")),
 )
@@ -374,7 +375,7 @@ _HREF_RE = re.compile(r"""href\s*=\s*["']([^"'#<>\s]+)["']""", re.I)
 def scan_body(text: str, url: str = "") -> Tuple[List[Tuple[str, str]], List[str]]:
     """([(finding_name, detail)], [links]) for one response body. Links are only
     returned for directory listings (they are the listing's entries)."""
-    text = text[:MAX_BODY_TEXT]
+    text = text[:SCAN_BODY_MAX]
     found: List[Tuple[str, str]] = []
     links: List[str] = []
     if LISTING_RE.search(text):
@@ -1134,9 +1135,13 @@ class Brain:
 
     # -- --resume support ------------------------------------------------------------
     def export_state(self) -> dict:
+        """Everything a --resume needs, including the final decisions themselves: a run killed
+        after this was saved must not lose findings that were never written to decisions.jsonl."""
         return {"version": STATE_VERSION, "completed": sorted([list(k) for k in self._completed]),
                 "spent": self.spent, "paused": dict(self._paused), "baseline": dict(self._baseline),
-                "tags": {h: sorted(t) for h, t in self.host_tags.items()}}
+                "tags": {h: sorted(t) for h, t in self.host_tags.items()}, "next_id": self._n,
+                "targets": dict(self._targets),
+                "decisions": [asdict(d) for d in self.decisions if d.action not in RETRYABLE]}
 
     def load_state(self, state: Any, prior: Iterable[dict] = ()) -> None:
         """Pick up a run that stopped early: final verdicts are not repeated, retryable
@@ -1150,16 +1155,26 @@ class Brain:
         self._baseline.update({str(k): v for k, v in (state.get("baseline") or {}).items() if isinstance(v, dict)})
         for h, t in (state.get("tags") or {}).items():
             self.host_tags.setdefault(str(h), set()).update(str(x) for x in t)
+        for rule, n in (state.get("targets") or {}).items():
+            if isinstance(n, int):
+                self._targets[str(rule)] = max(self._targets.get(str(rule), 0), n)
         names = {f.name for f in fields(Decision)}
-        for row in prior:
+        seen_ids = set()
+        rows = list(state.get("decisions") or []) + list(prior)  # the state is newest; prior fills gaps
+        for row in rows:
             if not isinstance(row, dict) or (row.get("rule"), row.get("key")) not in self._completed:
+                continue
+            if row.get("id") in seen_ids or any(d.rule == row.get("rule") and d.key == row.get("key")
+                                                 for d in self.decisions):
                 continue
             try:
                 d = Decision(**{k: v for k, v in row.items() if k in names})
             except TypeError:
                 continue
+            seen_ids.add(d.id)
             self.decisions.append(d)
-        self._n = len(self.decisions)
+        nums = [int(d.id[1:]) for d in self.decisions if re.fullmatch(r"d\d+", d.id)]
+        self._n = max([int(state.get("next_id") or 0)] + nums + [0])  # ids never repeat after a resume
 
     # -- reporting ------------------------------------------------------------------
     def summary(self) -> dict:
@@ -1274,8 +1289,23 @@ def _b64json(part: str) -> Any:
     try:
         raw = base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
         return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
+
+
+MAX_SANE_TIME = 32503680000  # year 3000
+
+
+def _sane_time(v: Any) -> Optional[float]:
+    """A JWT time claim only when it is a real, finite, plausible epoch number (a hostile token can
+    carry 1e999 or -1e999, which would crash int() and time.gmtime())."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if f == f and 0 <= f <= MAX_SANE_TIME else None
 
 
 def decode_jwt(token: str) -> Tuple[Optional[dict], Optional[dict]]:
@@ -1304,7 +1334,15 @@ def weak_jwt_secret(token: str, words: Iterable[str] = JWT_WORDLIST) -> Optional
 
 
 def analyze_jwt(token: str, now: Optional[float] = None) -> Outcome:
-    """Offline JWT review. Used by the jwt rule and by 10_tierA (no network at all)."""
+    """Offline JWT review. Used by the jwt rule and by 10_tierA (no network at all). Never raises:
+    a token is target data, so a hostile one must not stop the step that found it."""
+    try:
+        return _analyze_jwt(token, now)
+    except Exception as e:  # noqa: BLE001
+        return Outcome(results=[f"could not analyze this token ({type(e).__name__})"])
+
+
+def _analyze_jwt(token: str, now: Optional[float] = None) -> Outcome:
     out = Outcome()
     header, payload = decode_jwt(token)
     if header is None or payload is None:
@@ -1335,12 +1373,16 @@ def analyze_jwt(token: str, now: Optional[float] = None) -> Outcome:
             out.manual.append(f"'{k}' header: test whether the server trusts a key you control.")
     if "kid" in header:
         out.manual.append("'kid' header: test path traversal and injection in kid by hand.")
-    exp = payload.get("exp")
-    if exp is None:
+    exp_raw = payload.get("exp")
+    exp = _sane_time(exp_raw)
+    if exp_raw is None:
         out.results.append("no 'exp' claim: the token never expires")
         out.severity = _worse(out.severity, "medium")
-    elif isinstance(exp, (int, float)):
-        start = payload.get("iat") if isinstance(payload.get("iat"), (int, float)) else now
+    elif exp is None:
+        out.results.append("'exp' is not a usable timestamp (wrong type or out of range)")
+        out.severity = _worse(out.severity, "low")
+    else:
+        start = _sane_time(payload.get("iat")) or now
         days = (exp - start) / 86400
         if exp < now:
             out.results.append(f"expired on {time.strftime('%Y-%m-%d', time.gmtime(exp))}")

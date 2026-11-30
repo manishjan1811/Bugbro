@@ -1187,14 +1187,12 @@ class CircuitBreaker(LiveBase):
         h = "api.example.com"
         self.site.routes = {(h, "GET", "/x"): (429, [("Retry-After", "1")], "slow down")}
         f1 = self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)
-        f2 = self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)
         self.assertEqual(f1.status, 429)
-        self.assertIn("cooling down after Retry-After", f2.error)  # not sent during the cool-down
-        self.assertEqual(len(self.site.hits), 1)
         self.assertIsNone(self.bugbro.host_paused(h))
-        time.sleep(1.1)
-        self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)   # sent again after Retry-After...
-        self.assertEqual(len(self.site.hits), 2)
+        t0 = time.monotonic()
+        f2 = self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)  # waits out the short cool-down, then sends
+        self.assertGreaterEqual(time.monotonic() - t0, 0.8)
+        self.assertEqual((f2.status, len(self.site.hits)), (429, 2))
         self.assertIn("(again)", self.bugbro.host_paused(h))     # ...and a second 429 pauses for the run
         self.bugbro.http_fetch(self.o("api") + "/x", timeout=5)
         self.assertEqual(len(self.site.hits), 2)
@@ -1233,15 +1231,15 @@ class CircuitBreaker(LiveBase):
         f = self.bugbro.http_fetch(self.o("auth") + "/", timeout=5)
         self.assertEqual(f.headers.get("WWW-Authenticate"), "Negotiate, NTLM")
 
-    def test_health_survives_resume(self):
+    def test_health_is_written_but_never_reloaded(self):
         ctx = self.ctx()
         with self.bugbro._HEALTH_LOCK:
-            self.bugbro._HOST_HEALTH["x.example.com"] = {"timeouts": 0, "paused": "HTTP 429"}
+            self.bugbro._HOST_HEALTH["x.example.com"] = {"errors": 0, "pushback": 1, "paused": "HTTP 429"}
         self.bugbro.save_host_health(ctx)
-        with self.bugbro._HEALTH_LOCK:
-            self.bugbro._HOST_HEALTH.clear()
-        self.bugbro.load_host_health(ctx)
-        self.assertEqual(self.bugbro.host_paused("x.example.com"), "HTTP 429")
+        self.assertTrue((ctx.workdir / "host_health.json").exists())  # a report of this run
+        self.bugbro.reset_checkpoints(ctx)                               # --fresh
+        self.assertFalse((ctx.workdir / "host_health.json").exists())
+        self.assertFalse(hasattr(self.bugbro, "load_host_health"))      # an old pause can never come back
 
 
 class TierAFixes(LiveBase):
@@ -1332,9 +1330,10 @@ class StepHooks(LiveBase):
         ctx = self.ctx(apex=True, dns={"example.com": ["93.184.215.14"]})
         wl = Path(self.td.name) / "words.txt"
         wl.write_text("admin\n")
-        out = ("200      GET       10l       20w     1000c https://example.com/aaa\n"
-               "200      GET       10l       20w     1004c https://example.com/bbb\n"
-               "200      GET       40l       90w     5321c https://example.com/admin\n")
+        out = ('{"type":"response","url":"https://example.com/aaa","status":200,"content_length":1000}\n'
+               '{"type":"response","url":"https://example.com/bbb","status":200,"content_length":1004}\n'
+               '{"type":"statistics","requests":3}\n'
+               '{"type":"response","url":"https://example.com/admin","status":200,"content_length":5321}\n')
         orig = (self.bugbro.have, self.bugbro.run_capture, self.bugbro.http_fetch)
         self.bugbro.have = lambda tool: tool == "feroxbuster"
         self.bugbro.run_capture = lambda cmd, **kw: self.bugbro.RunResult(cmd[0], 0, out, "", 0, False)

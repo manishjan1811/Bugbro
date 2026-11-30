@@ -397,9 +397,9 @@ class TechTags(unittest.TestCase):
         known = bugbro.load_tag_stats(self.tpl)
         mapping = bugbro.load_tech_mapping(self.tpl)
         self.assertEqual(mapping, {"node.js": ["nodejs"]})
-        tags = bugbro.tech_to_tags(["WordPress:6.4", "Nginx:1.25", "Node.js", "Apache Tomcat", "Font Awesome", "WAF", "1.2"],
-                                   mapping, known)
-        self.assertEqual(tags, ["apache", "nginx", "nodejs", "tomcat", "wordpress"])
+        tags = bugbro.tech_to_tags(["WordPress:6.4", "Nginx:1.25", "Node.js", "Apache Tomcat", "Font Awesome", "WAF", "1.2",
+                                    "Apache", "Google Analytics"], mapping, known)
+        self.assertEqual(tags, ["nginx", "nodejs", "tomcat", "wordpress"])  # no vendor words like 'apache' 
         self.assertEqual(bugbro.tech_to_tags(["WordPress"], mapping, None), [])  # no stats: no guessing
 
     def test_nuclei_runs_per_tag_group(self):
@@ -410,7 +410,7 @@ class TechTags(unittest.TestCase):
         (work / "subdomains" / "httpx_profile.json").write_text(
             json.dumps({"url": hosts[0], "tech": ["WordPress", "Nginx"]}) + "\n"
             + json.dumps({"url": hosts[1], "tech": ["Nginx"]}) + "\n")
-        args = bugbro.build_parser().parse_args(["example.com", "--yes", "--workdir", str(work)])
+        args = bugbro.build_parser().parse_args(["example.com", "--yes", "--workdir", str(work), "--nuclei-tech"])
         ctx = bugbro.Ctx(args, "example.com", work)
         cmds = []
 
@@ -422,10 +422,12 @@ class TechTags(unittest.TestCase):
                 mock.patch.object(bugbro, "run_capture_tracked", fake), mock.patch.object(bugbro, "EVENTS", True), \
                 contextlib.redirect_stdout(out):
             r = bugbro.step_nuclei_takeover(ctx)
-        tagsets = sorted(c[c.index("-tags") + 1] for c in cmds)
-        self.assertEqual(tagsets, ["exposure,misconfig,takeover", "exposure,misconfig,takeover,nginx",
-                                   "exposure,misconfig,takeover,nginx,wordpress"])
-        self.assertTrue(all(c[c.index("-etags") + 1] == "intrusive,dos,fuzz" for c in cmds))
+        conds = sorted(c[c.index("-tc") + 1] if "-tc" in c else "" for c in cmds)
+        self.assertEqual(conds, ["", "(!contains(tags,'panel')) || contains(tags,'nginx')",
+                                 "(!contains(tags,'panel')) || contains(tags,'nginx') || contains(tags,'wordpress')"])
+        self.assertTrue(all(c[c.index("-etags") + 1] == bugbro.NUCLEI_DENY_TAGS for c in cmds))
+        self.assertTrue(all("default-login" in c[c.index("-etags") + 1] for c in cmds))
+        self.assertTrue(all(c[c.index("-ept") + 1] == "headless,code,javascript" for c in cmds))
         self.assertIn("tech-tags:nginx(1) nginx,wordpress(1)", r.detail)
         saved = json.loads((work / "nuclei_tech_tags.json").read_text())
         self.assertEqual(saved[hosts[0]]["templates"], {"nginx": 40, "wordpress": 1790})
